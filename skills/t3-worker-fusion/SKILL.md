@@ -19,12 +19,12 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
 ### 1. `gemini-review`：全量承接 coding + frontend 独立盲审（本地 AGY Neon high 仅作备用）
 - **总开关**：`/Users/longxiaking/.t3/hub/gemini-review-policy.json`（默认全量开启：`enabled: true`、`allowRedHard: true`、`allowRelease: true`、`maxRound: 3`、`timeoutSec: 360`）。
 - **默认原则**：能用 `gemini-review` 与 `Worker Fusion` 优先用这两个，本地 `AGY Neon high` 子代理彻底退居纯备用。
-- **触发方式**：凡 `coding (Astra)` 全量（常规 R1–R3 / `RED_HARD` / `--release`）、`frontend (Astra)` 视图与视觉复核，以及 `worker` 主审不可用回落 Neon 时，统一优先派 `gemini-review` 子代理（主 `muse/muse-ember-1.1 max` / 备 `claudeAgent/opencode-go/deepseek-v4.1-flash[1m] max`）执行：
+- **触发方式**：凡 `coding (Astra)` 全量（常规 R1–R3 / `RED_HARD` / `--release`）、`frontend (Astra)` 视图与视觉复核，以及 `worker` 主审不可用回落 Neon 时，统一优先派 `gemini-review` 子代理（主 `muse/muse-ember-1.1 max` / 备 `claudeAgent/opencode-go/deepseek-v4.1-flash[1m] max`）执行（注意：若 `frontend` 本轮实际降级由备用 Neon 写码，跑 `t3-gate.mjs` 必须加 `--no-gemini-app`，强制直走 `AGY Opus 5.5 high` 防止 Neon 自审）：
   ```bash
   /Users/longxiaking/.t3/bin/t3-gemini-review run \
-    --cwd <repo> --author <实际作者> --round <1|2|3> [--base <ref>] [--feature] [--complex] [--release] [--out <report.md>]
+    --cwd <repo> --author <实际作者> --round <1|2|3> [--base <ref>] [--feature] [--complex] [--final] [--release] [--out <report.md>]
   ```
-- **失败/失效保底**：仅当 `t3-gemini-review run` 明确失败或失效（如退出码 `3 / 4 / 5 / 11`：App 未开、超时、密钥自动拦截或未交卷）时，才回落备用模型：**`frontend` 回落 `AGY Opus 5.5 high`**，其余回落本地 `antigravity/gemini-4-neon high`（再不可用回落 `DeepSeek V4.1 Flash max`）。
+- **失败/失效保底**：仅当 `t3-gemini-review run` 明确失败或失效（退出码 `2 / 3 / 4 / 5`：Schema/参数错、需授权或未交卷、超时、App 未开）时，才回落备用模型：**`frontend` 回落 `AGY Opus 5.5 high`**，其余回落本地 `antigravity/gemini-4-neon high`（再不可用回落 `DeepSeek V4.1 Flash max`）。遇 **`exit 11`（密钥命中）严禁改派任何云端模型外发**，必须先停手清理敏感内容。
 
 ### 2. Worker Fusion：`worker` 事前蓝图 + 打回飞刀
 默认对 `worker`（主 Ember 1.1 max / 备 CC DeepSeek V4.1 Flash max）生效，提升复杂实现一次成型率：
