@@ -403,3 +403,109 @@ fn advice_rechecks_export_and_permission_buttons() -> Test {
     assert!(fs::read_to_string(f.queue.join("calls"))?.contains("|允许|Allow"));
     Ok(())
 }
+
+#[test]
+fn audit_dry_run_and_input_validation() -> Test {
+    let f = Fixture::new()?;
+    let dry = || {
+        let mut c = f.cli("audit");
+        c.env("CUA_DRIVER_BIN", f.dir.join("absent"))
+            .arg("--dry-run");
+        c
+    };
+    for args in [
+        vec![],
+        vec!["--brief", " "],
+        vec!["--brief", "goal", "--author", "gpt"],
+        vec!["--brief", "goal", "--mode", "plan"],
+        vec!["--brief", "goal", "--round", "1"],
+        vec!["--brief", "goal", "--base", "main"],
+        vec!["--brief", "goal", "--inline-diff", "change.diff"],
+        vec!["--brief", "goal", "--allow-path", "src"],
+        vec!["--brief", "goal", "--patch-out", "p.diff"],
+        vec!["--brief", "goal", "--feature"],
+        vec!["--brief", "goal", "--complex"],
+        vec!["--brief", "goal", "--final"],
+        vec!["--brief", "goal", "--release"],
+        vec!["--brief", "goal", "--focus", "../x"],
+        vec!["--brief", "goal", "--focus", ".env"],
+        vec!["--brief", "goal", "--timeout", "0"],
+    ] {
+        output(dry().args(args).output()?, 2)?;
+    }
+    let fake = format!("hunt sk-{}", "X".repeat(32));
+    let result = output(dry().args(["--brief", &fake]).output()?, 11)?;
+    assert_eq!(result, json!({"error": "SENSITIVE_BRIEF"}));
+    assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), 0);
+    let task = output(
+        dry()
+            .current_dir(&f.dir)
+            .arg("--cwd")
+            .arg(&f.repo)
+            .args([
+                "--brief",
+                "hunt bugs",
+                "--focus",
+                "src/lib.rs",
+                "--focus",
+                "dir/",
+                "--focus=README.md",
+            ])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(task["kind"], "audit");
+    assert_eq!(task["dryRun"], true);
+    assert_eq!(task["brief"], "hunt bugs");
+    assert_eq!(
+        task["focusFiles"],
+        json!(["src/lib.rs", "dir", "README.md"])
+    );
+    assert_eq!(task["repoRoot"], json!(f.repo.canonicalize()?));
+    assert_eq!(task["repo"], "repo");
+    let file = f
+        .queue
+        .join("tasks")
+        .join(format!("{}.json", task["taskId"].as_str().ok_or("id")?));
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(file)?)?;
+    assert!(saved.get("dryRun").is_none());
+    assert_eq!(saved["kind"], "audit");
+    assert_eq!(
+        saved["focusFiles"],
+        json!(["src/lib.rs", "dir", "README.md"])
+    );
+    assert_eq!(saved["head"], task["head"]);
+    assert!(!f.queue.join("calls").exists());
+    Ok(())
+}
+
+#[test]
+fn audit_background_report() -> Test {
+    let f = Fixture::new()?;
+    let path = f.dir.join("audit.md");
+    let result = output(
+        f.cli("audit")
+            .env("MOCK_MODE", "auditblock")
+            .args(["--brief", "hunt bugs", "--focus", "src/lib.rs", "--out"])
+            .arg(&path)
+            .output()?,
+        0,
+    )?;
+    assert_eq!(result["verdict"], "BLOCK");
+    assert_eq!(result["summary"], "found bug");
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    let md = fs::read_to_string(&path)?;
+    assert!(md.contains("# Gemini Neon 扫仓找 Bug · BLOCK"), "{md}");
+    assert!(md.contains("## BLOCK · race"), "{md}");
+    assert!(md.contains("src/lib.rs:3"), "{md}");
+    assert!(md.contains("升级条件"), "{md}");
+    assert!(md.contains("repro"), "{md}");
+    assert!(md.contains("## 未验范围\n\nmanual"), "{md}");
+    assert!(!md.contains("null"), "{md}");
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(calls.contains("review_submit_result"), "{calls}");
+    assert!(!calls.contains("advise_submit_result"), "{calls}");
+    assert!(!f.queue.join("dispatch.lock").exists());
+    Ok(())
+}

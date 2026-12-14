@@ -62,6 +62,8 @@ case "$tool" in
                 case "$MOCK_MODE" in
                     pass|menu)
                         printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_submit_result","arguments":{"task_id":"%s","verdict":"PASS","summary":"done","blocks":[],"notes":[],"unchecked_scope":["manual"]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError ;;
+                    auditblock)
+                        printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_submit_result","arguments":{"task_id":"%s","verdict":"BLOCK","summary":"found bug","blocks":[{"file":"src/lib.rs","line":3,"title":"race","trigger":"concurrent","expected":"serial","actual":"race","impact":"corrupt","evidence_type":"static_trace"}],"notes":[{"title":"suspect","detail":"maybe","upgrade_condition":"repro"}],"unchecked_scope":["manual"]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError ;;
                     plan|patch|forged)
                         grep -q "$id type_text .*advise_submit_result" calls
                         patch=''

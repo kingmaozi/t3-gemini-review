@@ -31,7 +31,7 @@ fn registry() -> Vec<Tool> {
     };
     register(
         "review_get_brief",
-        "Read the task kind and brief. Review diffs are capped at 64 KiB. Advice includes mode, allowedPaths and focusFiles.",
+        "Read the task kind and brief. Review diffs are capped at 64 KiB. Advice includes mode, allowedPaths and focusFiles. Audit includes repo, head, brief and focusFiles.",
         object(json!({"task_id":id()}), task),
         true,
         |_, t, _| brief(t),
@@ -75,8 +75,11 @@ fn registry() -> Vec<Tool> {
         schema::submission(),
         false,
         |store, task, args| {
-            if task.get("kind").is_some_and(|kind| kind != "review") {
-                return Err(Error(2, "Expected review task"));
+            if task
+                .get("kind")
+                .is_some_and(|kind| kind != "review" && kind != "audit")
+            {
+                return Err(Error(2, "Expected review or audit task"));
             }
             validate_result(&args)?;
             submit(store, task, args)
@@ -96,6 +99,11 @@ fn registry() -> Vec<Tool> {
     tools
 }
 fn brief(task: &Value) -> Result<Value> {
+    if task["kind"] == "audit" {
+        return Ok(json!({"taskId":task["taskId"], "kind":"audit",
+            "repo":task["repo"],"head":task["head"],"brief":task["brief"],
+            "focusFiles":task["focusFiles"]}));
+    }
     if task["kind"] == "advise" {
         return Ok(
             json!({"taskId":task["taskId"], "kind":"advise","mode":task["mode"],

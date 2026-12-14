@@ -587,6 +587,66 @@ fn advice_rejects_timestamped_exact_names_without_allowlist() -> Test {
 }
 
 #[test]
+fn audit_brief_submit_and_advise_rejection() -> Test {
+    let f = Fixture::new()?;
+    let task = output(
+        f.cli("audit")
+            .args([
+                "--brief",
+                "hunt bugs",
+                "--focus",
+                "src/lib.rs",
+                "--focus",
+                "dir/",
+                "--dry-run",
+            ])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(task["kind"], "audit");
+    assert_eq!(task["focusFiles"], json!(["src/lib.rs", "dir"]));
+    let id = &task["taskId"];
+    let r = exchange(
+        &f,
+        vec![
+            call("get_brief", id, json!({})),
+            submit_advice(id, advice("plan")),
+        ],
+    )?;
+    let brief = content(&r[0])?;
+    for key in ["taskId", "kind", "repo", "head", "brief", "focusFiles"] {
+        assert_eq!(
+            brief.get(key).ok_or("missing brief field")?,
+            &task[key],
+            "{key}"
+        );
+    }
+    assert!(brief.get("diff").is_none());
+    assert!(brief.get("repoRoot").is_none());
+    assert_eq!(r[1]["isError"], true, "{:?}", r[1]);
+    assert_eq!(fs::read_dir(f.queue.join("results"))?.count(), 0);
+    let r = exchange(
+        &f,
+        vec![call(
+            "submit_result",
+            id,
+            json!({"verdict": "PASS", "summary": "clean", "blocks": [], "notes": [], "unchecked_scope": "manual"}),
+        )],
+    )?;
+    assert_eq!(content(&r[0])?["verdict"], "PASS");
+    let path = f
+        .queue
+        .join("results")
+        .join(format!("{}.json", id.as_str().ok_or("id")?));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(saved["submittedAt"].is_string());
+    assert_eq!(saved["task_id"], *id);
+    assert_eq!(saved["verdict"], "PASS");
+    Ok(())
+}
+
+#[test]
 fn advice_rejects_ambiguous_git_and_extended_headers() -> Test {
     reject_ambiguous_headers(
         &[

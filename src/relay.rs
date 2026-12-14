@@ -1,4 +1,5 @@
 mod advice;
+mod audit;
 use crate::{
     Error, Result,
     cua::{self, Driver},
@@ -19,6 +20,7 @@ const BAD_ARGS: Error = Error(2, "INVALID_ARGUMENTS");
 const BAD_GATE: Error = Error(2, "INVALID_GATE_OUTPUT");
 struct Options {
     advice: advice::Advice,
+    audit: audit::Audit,
     cwd: PathBuf,
     author: String,
     round: u8,
@@ -31,9 +33,10 @@ struct Options {
     out: Option<PathBuf>,
 }
 impl Options {
-    fn parse(mut args: impl Iterator<Item = String>, advise: bool) -> Result<Self> {
+    fn parse(mut args: impl Iterator<Item = String>, mode: &str) -> Result<Self> {
         let mut opt = Self {
             advice: advice::Advice::default(),
+            audit: audit::Audit::default(),
             cwd: env::current_dir()?,
             author: String::new(),
             round: 1,
@@ -57,26 +60,34 @@ impl Options {
             };
             match key {
                 "--feature" | "--complex" | "--final" | "--release"
-                    if !advise && !item.contains('=') =>
+                    if mode == "review" && !item.contains('=') =>
                 {
                     opt.flags.push(item)
                 }
                 "--dry-run" if !item.contains('=') => opt.dry_run = true,
-                "--mode" if advise => opt.advice.mode = value()?,
-                "--allow-path" if advise => {
+                "--mode" if mode == "advise" => opt.advice.mode = value()?,
+                "--allow-path" if mode == "advise" => {
                     let path = value()?;
                     opt.advice
                         .allowed
                         .push(path.strip_suffix('/').unwrap_or(&path).to_owned());
                 }
-                "--focus" if advise => opt.advice.focus.push(value()?),
-                "--patch-out" if advise => opt.advice.patch_out = Some(value()?.into()),
+                "--focus" if mode == "advise" => opt.advice.focus.push(value()?),
+                "--focus" if mode == "audit" => {
+                    let path = value()?;
+                    opt.audit
+                        .focus
+                        .push(path.strip_suffix('/').unwrap_or(&path).to_owned());
+                }
+                "--patch-out" if mode == "advise" => opt.advice.patch_out = Some(value()?.into()),
                 "--cwd" => opt.cwd = value()?.into(),
-                "--author" if !advise => {
+                "--author" if mode == "review" => {
                     has_author = true;
                     opt.author = value()?.trim().to_ascii_lowercase()
                 }
-                "--round" if !advise => opt.round = value()?.parse().map_err(|_| BAD_ARGS)?,
+                "--round" if mode == "review" => {
+                    opt.round = value()?.parse().map_err(|_| BAD_ARGS)?
+                }
                 "--timeout" => {
                     let d = Duration::try_from_secs_f64(value()?.parse().map_err(|_| BAD_ARGS)?)
                         .map_err(|_| BAD_ARGS)?;
@@ -85,9 +96,9 @@ impl Options {
                     }
                     opt.timeout = Some(d)
                 }
-                "--inline-diff" if !advise => opt.inline = Some(value()?.into()),
+                "--inline-diff" if mode == "review" => opt.inline = Some(value()?.into()),
                 "--brief" => opt.brief = Some(value()?),
-                "--base" if !advise => opt.base = Some(value()?),
+                "--base" if mode == "review" => opt.base = Some(value()?),
                 "--out" => opt.out = Some(value()?.into()),
                 _ => return Err(BAD_ARGS),
             }
@@ -97,9 +108,10 @@ impl Options {
         }
         opt.cwd = opt.cwd.canonicalize()?;
         if !opt.cwd.is_dir()
-            || !(1..=3).contains(&opt.round)
-            || (!advise && opt.author.is_empty())
-            || !opt.author.bytes().all(|b| b.is_ascii_lowercase())
+            || (mode == "review"
+                && (!(1..=3).contains(&opt.round)
+                    || opt.author.is_empty()
+                    || !opt.author.bytes().all(|b| b.is_ascii_lowercase())))
         {
             return Err(BAD_ARGS);
         }
@@ -217,17 +229,34 @@ fn report(task: &Value, result: &Value) -> String {
     fn text(v: &Value) -> &str {
         v.as_str().unwrap_or("")
     }
-    let mut lines = vec![
-        format!("# Gemini Neon 审查 · {}\n", text(&result["verdict"])),
-        format!(
-            "{} · {} · R{} · {}\n",
-            text(&task["repo"]),
-            text(&task["snapshotHash"]),
-            task["round"],
-            text(&task["taskId"])
-        ),
-        text(&result["summary"]).to_owned(),
-    ];
+    let mut lines = if task["kind"] == "audit" {
+        let head = task["head"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("NO_HEAD");
+        vec![
+            format!("# Gemini Neon 扫仓找 Bug · {}\n", text(&result["verdict"])),
+            format!(
+                "{} · {} · {}\n",
+                text(&task["repo"]),
+                head,
+                text(&task["taskId"])
+            ),
+            text(&result["summary"]).to_owned(),
+        ]
+    } else {
+        vec![
+            format!("# Gemini Neon 审查 · {}\n", text(&result["verdict"])),
+            format!(
+                "{} · {} · R{} · {}\n",
+                text(&task["repo"]),
+                text(&task["snapshotHash"]),
+                task["round"],
+                text(&task["taskId"])
+            ),
+            text(&result["summary"]).to_owned(),
+        ]
+    };
     for (key, label) in [("blocks", "BLOCK"), ("notes", "NOTE")] {
         for item in result[key].as_array().into_iter().flatten() {
             lines.push(format!("\n## {label} · {}\n", text(&item["title"])));
@@ -295,14 +324,22 @@ pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
             },
         );
     }
-    if !matches!(command.as_str(), "pack" | "run" | "advise") {
+    if !matches!(command.as_str(), "pack" | "run" | "advise" | "audit") {
         return Err(BAD_ARGS);
     }
-    let opt = Options::parse(args, command == "advise")?;
+    let mode = match command.as_str() {
+        "advise" => "advise",
+        "audit" => "audit",
+        _ => "review",
+    };
+    let opt = Options::parse(args, mode)?;
     let id = store::nonce()?;
     let store = Store::open()?;
     if command == "advise" {
         return opt.advice.execute(&opt, &store, &id);
+    }
+    if command == "audit" {
+        return opt.audit.execute(&opt, &store, &id);
     }
     let mut task = opt.pack(&store, &id)?;
     if command == "pack" {

@@ -1,6 +1,6 @@
 ---
 name: t3-worker-fusion
-description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.app（任务模式 · Neon 独立额度）通过零抢焦点后台 CLI（/Users/longxiaking/.t3/bin/t3-gemini-review）与本地只读沙箱 MCP（gemini-review-mcp）接入 T3 工程闭环。覆盖：(1) gemini-review 子代理承接 Astra 编码独立盲审；(2) Worker Fusion 事前蓝图（advise --mode plan）与审查打回飞刀（advise --mode patch），强制同步等待落地、白名单校验、git apply --check 与异构复审。"
+description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本机 macOS Gemini.app（任务模式 · Neon 独立额度）通过零抢焦点后台 CLI（/Users/longxiaking/.t3/bin/t3-gemini-review）与本地只读沙箱 MCP（gemini-review-mcp）接入 T3 工程闭环。覆盖：(1) gemini-review 子代理承接 Astra 编码与前端独立盲审；(2) Worker Fusion 事前蓝图（advise --mode plan）与审查打回飞刀（advise --mode patch）；(3) Explorer Fusion 全仓只读扫 Bug 与深度排障（audit，支持多域并发调用）。"
 ---
 
 # T3 Worker Fusion & `gemini-review`
@@ -13,10 +13,10 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
 
 - **零抢桌面控制权 & 原生并发**：所有驱动走本机已授权 `cua-driver call` 的 `delivery_mode: "background"`，绝不 `AXRaise`、不动鼠标、不碰剪贴板、不点会弹前台 `NSMenu` 的文件夹按钮；原子锁 `dispatch.lock` 仅锁 ~2s 点火动作，发完即释放，各任务按独立 `results/<task_id>.json` 并行等待回收——**天然支持多路并发**（多条独立 `gemini-review` / Worker Fusion 任务可直接同回合并行 `delegate_task`，无需人为串行排队，建议单机并发 3–6 路）。
 - **全仓只读沙箱 + 结构化交卷**：`Gemini.app` 已挂接本地 MCP `t3-gemini-review`（`/Users/longxiaking/.t3/bin/gemini-review-mcp`，勾选完整文件访问权限），进程内强制 realpath 沙箱与敏感文件黑名单拦截（`.env*`、`*.pem`、`*.key`、`config.toml`、`.npmrc`、`.git/config` 等），永不直接修改业务仓库。
-- **硬同步阻塞铁律（防主会话错乱）**：`worker` 与 `gemini-review` 调用 `/Users/longxiaking/.t3/bin/t3-gemini-review` 时，**必须前台同步阻塞等待命令退出**，严禁后台挂起或不等蓝图/飞刀落地就提前结束回合；拿到飞刀补丁后必须在同会话内完成 `git apply --check` → 落盘 → 补反例跑绿再汇报。
+- **硬同步阻塞铁律（防主会话错乱）**：`worker`、`explorer` 与 `gemini-review` 调用 `/Users/longxiaking/.t3/bin/t3-gemini-review` 时，**必须前台同步阻塞等待命令退出**（单会话内并发多域 `audit` 时用后台子进程加 `wait` 收口，同样必须等全部任务退出并回收报告后再汇报），严禁不等报告落地就提前结束回合；拿到飞刀补丁后必须在同会话内完成 `git apply --check` → 落盘 → 补反例跑绿再汇报。
 - **严禁同模/合著自审**：`worker` 若直接采纳了 Neon 的 `--mode patch` 飞刀补丁，汇报实际作者须按 `--author neon --co-author ember`（或 `--co-author ds`）交由异构 `Astra 6.3` 独立审查，同时排除 Neon 与参与合著的 worker 模型；若仅参考 `--mode plan` 蓝图大幅照搬核心设计，同样加 `--co-author neon` 避免回落至同一 Neon 自审。
 
-## 一、默认开启的两种模式
+## 一、默认开启的三种模式
 
 ### 1. `gemini-review`：全量承接 coding + frontend 独立盲审（本地 AGY Neon high 仅作备用）
 - **总开关**：`/Users/longxiaking/.t3/hub/gemini-review-policy.json`（默认全量开启：`enabled: true`、`allowRedHard: true`、`allowRelease: true`、`maxRound: 3`、`timeoutSec: 360`）。
@@ -55,6 +55,23 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
   3. `git -C <repo> apply /tmp/wf_fix.patch` 并补齐反例单测跑绿；
   4. 交卷标明 `--author neon --co-author ember`（或 `ds`），走异构 `Astra 6.3` 复审并排除合著者自审。
 - **静默降级**：仅当 `t3-gemini-review advise` 明确返回非 `0` 退出码（且非 `exit 11` 密钥拦截）时，`worker` 在同会话内立即独立完成，不阻塞流程；遇 `exit 11` 必须立即停手脱敏，严禁外发敏感内容。
+
+### 3. Explorer Fusion：`explorer` 扫仓找 Bug / 深度排障（`t3-gemini-review audit`，支持多域并发）
+已对 `explorer`（主 `Ember 1.1 max` / 备 `CC DeepSeek V4.1 Flash max`）开放只读找虫引擎，**无需新增子代理角色**：
+
+- **普通探路 / 查接口 / 切 ≤12KB 上下文（约 80% 场景）**：纯 `explorer` 自己秒完，**不调用** `audit`，不白等。
+- **全仓找 Bug / 疑难根因排查 / 跨版本行为对比 / 质量痛点深挖**：启用 **Explorer Fusion 两段式闭环**：
+  1. **第一段（Ember 划域圈热点，15~30 秒）**：先把仓库按风险或业务专项切成 2–6 个聚焦域，为每个域确定精准 `--focus <rel_path>` 清单与脱敏疑点假设（严禁把整仓不划范围丢给 Neon 盲扫）。
+  2. **第二段（并发 `t3-gemini-review audit` 调 `Gemini.app Neon` 深挖）**：因为 `dispatch.lock` 仅锁 ~2 秒点火，**多域直接并发启动并 `wait` 收口**（建议单机并发 3–6 路）：
+     ```bash
+     /Users/longxiaking/.t3/bin/t3-gemini-review audit \
+       --cwd <repo> \
+       --focus <核心文件或目录1> --focus <核心文件或目录2> \
+       --brief "聚焦审计域、关键入口与待核风险假设（脱敏，不含密钥）" \
+       --out /tmp/audit_domain1.md
+     ```
+  3. **第三段（Ember 落地核实去噪）**：等全部 `audit` 退出后，对照源码核实 Neon 报出的每条 `BLOCK` / `NOTE` 的 `file:line` 与逻辑前提，过滤误报，汇总成按 P0/P1 排序的实锤清单交回主会话。
+- **零新弹窗保证**：`audit` 复用了已授权的 6 个只读 MCP 工具与 `review_submit_result` Schema，不新增工具名。遇 `exit 11` 立即停手脱敏；遇其他非 `0` 退出先重试 1 次，仍失败再降级由 `explorer` 自查并明示未走 Neon 深挖。
 
 ## 二、日常运维与退出码速查
 
