@@ -26,10 +26,11 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
   ```
 - **失败/失效保底（禁单次早切）**：若 `gemini-review` 子代理提前返回或首次失败（含退出码 `2 / 3 / 4 / 5`：Schema/参数错、需授权或未交卷、超时、App 未开），**必须先用 `t3_thread_send` 在原会话让其继续完成或同模型重试，严禁单次失败或提前返回就重新开始或切换模型**；仅当**连续失败 2 次**时才回落备用模型：**`frontend` 回落 `AGY Opus 5.5 high`**，其余回落本地 `antigravity/gemini-4-neon high`（再连续失败 2 次回落 `DeepSeek V4.1 Flash max`）。遇 **`exit 11`（密钥命中）严禁改派任何云端模型外发**，必须先停手清理敏感内容。
 
-### 2. Worker Fusion：`worker` 事前蓝图 + 打回飞刀
-默认对 `worker`（主 Ember 1.1 max / 备 CC DeepSeek V4.1 Flash max）生效，提升复杂实现一次成型率：
+### 2. Worker Fusion：`worker` 自主按需调用事前蓝图 / 飞刀顾问
+已安装到各 CLI 的 `skills/t3-worker-fusion` 目录，由 `worker`（主 Ember 1.1 max / 备 CC DeepSeek V4.1 Flash max）**自行判断是否需要借脑**：
 
-- **动笔前借脑（防打回 · `--mode plan`）**：遇到多文件联动、复杂边界或陌生模块时先拿精准实施蓝图：
+- **无需借脑时直接做**：任务清晰、单文件小改、纯构建/跑绿或自己能稳妥搞定时，直接完成，不浪费等待时间。
+- **按需动笔前借脑（`--mode plan`）**：遇到跨文件联动、复杂边界或陌生模块，觉得需要 Neon 顾问先给实施蓝图时按需调用：
   ```bash
   /Users/longxiaking/.t3/bin/t3-gemini-review advise \
     --cwd <repo> --mode plan \
@@ -37,7 +38,7 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
     --brief "任务目标、接口契约与验收标准（脱敏，不含密钥）" \
     --out /tmp/wf_plan.md
   ```
-- **审查打回出飞刀（一刀破局 · `--mode patch`）**：被审查 `BLOCK` 打回时，把上轮 `BLOCK` 清单与白名单路径喂给 Neon 拿精准 `unified diff`：
+- **按需审查打回出飞刀（`--mode patch`）**：被审查 `BLOCK` 打回或卡壳时，由 `worker` 自判是否需要把上轮 `BLOCK` 清单与白名单路径喂给 Neon 顾问拿 `unified diff` 飞刀：
   ```bash
   /Users/longxiaking/.t3/bin/t3-gemini-review advise \
     --cwd <repo> --mode patch \
