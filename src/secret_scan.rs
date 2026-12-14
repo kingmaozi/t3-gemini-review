@@ -2,13 +2,24 @@ use crate::{Error, Result};
 use regex::Regex;
 use std::collections::HashSet;
 
-pub fn scan(diff: &str, files: &[String]) -> Result<Vec<String>> {
-    let sensitive = Error(11, "SENSITIVE_DIFF");
-    let keys = Regex::new(concat!(
+fn key_pattern() -> Result<Regex> {
+    Regex::new(concat!(
         r"-----BEGIN (?:.* )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|",
         r"gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}"
     ))
-    .map_err(|_| Error(11, "SCAN_UNAVAILABLE"))?;
+    .map_err(|_| Error(11, "SCAN_UNAVAILABLE"))
+}
+
+pub fn scan_brief(brief: &str) -> Result<()> {
+    if key_pattern()?.is_match(brief) {
+        return Err(Error(11, "SENSITIVE_BRIEF"));
+    }
+    Ok(())
+}
+
+pub fn scan(diff: &str, files: &[String]) -> Result<Vec<String>> {
+    let sensitive = Error(11, "SENSITIVE_DIFF");
+    let keys = key_pattern()?;
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
     let mut add = |p: &str| -> Result<()> {

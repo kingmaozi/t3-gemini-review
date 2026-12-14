@@ -29,8 +29,9 @@ case "$tool" in
                 case "$MOCK_MODE" in
                     missing) row='[9] AXButton id=copy-button';;
                     permission) row='[9] AXButton (允许一次) [id=tab_stop_允许一次]';;
+                    bare) case "$arg" in *'|允许|Allow'*) row='[9] AXButton (Allow)' ;; *) exit 40 ;; esac ;;
                     slow) exec sleep 1;;
-                    *) row='[119] AXButton (确认对话连接) [id=sidebar.conversation.c_1]\n[9] AXButton id=stop_button';;
+                    *) row='[119] AXButton (确认对话连接) [id=sidebar.conversation.c_1]\n[120] AXButton (允许一次) [id=sidebar.conversation.c_2]\n[9] AXButton id=stop_button';;
                 esac ;;
             *发起新对话*)
                 row='[1] AXButton 发起新对话'
@@ -48,7 +49,7 @@ case "$tool" in
         case "$arg" in *'"path":["文件","发起新对话"]'*) ;; *) exit 36;; esac
         echo '{}' ;;
     type_text)
-        case "$arg" in *@t3-gemini-review*review_get_brief*review_list_files*review_search_code*review_read_file*review_submit_result*) ;; *) exit 37;; esac
+        case "$arg" in *@t3-gemini-review*review_get_brief*review_list_files*review_search_code*review_read_file*review_submit_result*|*@t3-gemini-review*review_get_brief*review_list_files*review_search_code*review_read_file*advise_submit_result*allowedPaths*) ;; *) exit 37;; esac
         [ "$MOCK_MODE" != refused ] || { echo '{"effect":"refused"}'; exit; }
         echo '{}' ;;
     click)
@@ -61,6 +62,17 @@ case "$tool" in
                 case "$MOCK_MODE" in
                     pass|menu)
                         printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_submit_result","arguments":{"task_id":"%s","verdict":"PASS","summary":"done","blocks":[],"notes":[],"unchecked_scope":["manual"]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError ;;
+                    plan|patch|forged)
+                        grep -q "$id type_text .*advise_submit_result" calls
+                        patch=''
+                        if [ "$MOCK_MODE" != plan ]; then
+                            patch=',"patch":"--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"'
+                        fi
+                        if [ "$MOCK_MODE" = forged ]; then
+                            printf '{"kind":"advise","task_id":"%s","mode":"patch","plan":[{"file":"src/lib.rs","action":"modify","rationale":"why"}],"summary":"done","invariants":[],"test_cases":[]%s}' "$id" "$patch" > "results/$id.json"
+                        else
+                            printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"advise_submit_result","arguments":{"task_id":"%s","mode":"%s","summary":"blueprint","plan":[{"file":"src/lib.rs","action":"modify","symbols":["run"],"rationale":"why","key_snippet":"sample"}],"invariants":["stable"],"test_cases":["empty"],"risks":["risk"]%s}}}\n' "$id" "$MOCK_MODE" "$patch" | "$MOCK_MCP" | grep -qv isError
+                        fi ;;
                     mismatch)
                         printf '{"task_id":"mismatch","verdict":"PASS","summary":"done","blocks":[],"notes":[]}' > "results/$id.json" ;;
                 esac ;;

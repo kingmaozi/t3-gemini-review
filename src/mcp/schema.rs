@@ -43,6 +43,32 @@ pub fn submission() -> Value {
         &["task_id", "verdict", "summary", "blocks", "notes"],
     )
 }
+pub fn advice() -> Value {
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let step = object(
+        json!({
+            "file":text(),"action":{"type":"string","enum":["create","modify","delete"]},
+            "symbols":strings,"rationale":text(),"key_snippet":{"type":"string"}
+        }),
+        &["file", "action", "rationale"],
+    );
+    object(
+        json!({
+            "task_id":id(),"mode":{"type":"string","enum":["plan","patch"]},"summary":text(),
+            "plan":{"type":"array","items":step,"minItems":1},
+            "invariants":strings,"test_cases":strings,"patch":{"type":"string"},"risks":strings
+        }),
+        &[
+            "task_id",
+            "mode",
+            "summary",
+            "plan",
+            "invariants",
+            "test_cases",
+        ],
+    )
+}
+
 fn valid_lines(s: &str) -> bool {
     let parse = |v: &str| {
         v.parse::<u64>()
@@ -66,9 +92,10 @@ pub fn valid(schema: &Value, value: &Value) -> bool {
                 .iter()
                 .all(|(key, v)| valid(&schema["properties"][key], v))
         }),
-        Some("array") => value
-            .as_array()
-            .is_some_and(|a| a.iter().all(|v| valid(&schema["items"], v))),
+        Some("array") => value.as_array().is_some_and(|a| {
+            a.len() as u64 >= schema["minItems"].as_u64().unwrap_or(0)
+                && a.iter().all(|v| valid(&schema["items"], v))
+        }),
         Some("boolean") => value.is_boolean(),
         Some("integer") => value
             .as_u64()

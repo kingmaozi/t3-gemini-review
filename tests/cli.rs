@@ -254,3 +254,152 @@ fn serialized_dispatch_parallel_wait() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn advice_dry_run_and_input_validation() -> Test {
+    let f = Fixture::new()?;
+    fs::remove_file(f.dir.join("policy.json"))?;
+    let dry = || {
+        let mut c = f.cli("advise");
+        c.env("CUA_DRIVER_BIN", f.dir.join("absent"))
+            .arg("--dry-run");
+        c
+    };
+    for args in [
+        vec![],
+        vec!["--brief", " "],
+        vec!["--brief", "task", "--mode", "review"],
+        vec!["--brief", "task", "--author", "gpt"],
+        vec!["--brief", "task", "--focus", "../escape"],
+        vec!["--brief", "task", "--allow-path", "/src"],
+        vec!["--brief", "task", "--allow-path", "src/.env"],
+        vec!["--brief", "task", "--timeout", "0"],
+    ] {
+        output(dry().args(args).output()?, 2)?;
+    }
+    let fake = format!("goal\nhidden sk-{}", "X".repeat(32));
+    let result = output(dry().args(["--brief", &fake]).output()?, 11)?;
+    assert_eq!(result, json!({"error":"SENSITIVE_BRIEF"}));
+    assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), 0);
+    let task = output(
+        dry()
+            .current_dir(&f.dir)
+            .arg("--cwd")
+            .arg(&f.repo)
+            .args([
+                "--brief",
+                "goal",
+                "--allow-path",
+                "src/",
+                "--allow-path=README.md",
+                "--focus",
+                "src/lib.rs",
+                "--focus=README.md",
+            ])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(task["mode"], "plan");
+    assert_eq!(task["kind"], "advise");
+    assert_eq!(task["dryRun"], true);
+    assert_eq!(task["repoRoot"], json!(f.repo.canonicalize()?));
+    assert_eq!(task["allowedPaths"], json!(["src", "README.md"]));
+    assert_eq!(task["focusFiles"], json!(["src/lib.rs", "README.md"]));
+    let file = f
+        .queue
+        .join("tasks")
+        .join(format!("{}.json", task["taskId"].as_str().ok_or("id")?));
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(file)?)?;
+    assert!(saved.get("dryRun").is_none());
+    assert_eq!(saved["brief"], "goal");
+    assert!(!f.queue.join("calls").exists());
+    Ok(())
+}
+
+#[test]
+fn advice_background_plan_patch_and_artifacts() -> Test {
+    for mode in ["plan", "patch"] {
+        let f = Fixture::new()?;
+        let report = f.dir.join("advice.md");
+        let diff = f.dir.join("proposal.diff");
+        let mut c = f.cli("advise");
+        c.env("MOCK_MODE", mode)
+            .args(["--brief", "private goal", "--allow-path", "src", "--out"])
+            .arg(&report);
+        if mode == "patch" {
+            c.args(["--mode", "patch", "--patch-out"]).arg(&diff);
+        } else {
+            fs::remove_file(f.dir.join("policy.json"))?;
+        }
+        let result = output(c.output()?, 0)?;
+        assert_eq!(result["kind"], "advise");
+        assert_eq!(result["mode"], mode);
+        assert!(result["submittedAt"].is_string());
+        assert!(result.get("verdict").is_none());
+        assert_eq!(fs::metadata(&report)?.permissions().mode() & 0o777, 0o600);
+        let md = fs::read_to_string(report)?;
+        for text in [
+            "blueprint",
+            "src/lib.rs",
+            "why",
+            "run",
+            "sample",
+            "stable",
+            "empty",
+            "risk",
+        ] {
+            assert!(md.contains(text), "{text}");
+        }
+        if mode == "patch" {
+            let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+            assert_eq!(fs::read_to_string(&diff)?, patch);
+            assert!(md.contains(patch));
+            assert_eq!(fs::metadata(&diff)?.permissions().mode() & 0o777, 0o600);
+        } else {
+            assert!(!diff.exists());
+        }
+        let calls = fs::read_to_string(f.queue.join("calls"))?;
+        assert!(calls.contains("advise_submit_result"));
+        assert!(!calls.contains("private goal"));
+        assert!(!f.queue.join("dispatch.lock").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn advice_rechecks_export_and_permission_buttons() -> Test {
+    let f = Fixture::new()?;
+    let diff = f.dir.join("proposal.diff");
+    for (mode, code, error) in [
+        ("forged", 2, "Patch outside allowedPaths"),
+        ("bare", 3, "NEEDS_INTERACTION"),
+        ("missing", 3, "RESULT_NOT_SUBMITTED"),
+        ("busy", 4, "REVIEW_TIMEOUT"),
+        ("other", 5, "MODEL_NOT_NEON"),
+    ] {
+        let timeout = if code == 4 { "0.25" } else { "2" };
+        let result = output(
+            f.cli("advise")
+                .env("MOCK_MODE", mode)
+                .args([
+                    "--brief",
+                    "goal",
+                    "--mode",
+                    "patch",
+                    "--allow-path",
+                    "tests",
+                    "--timeout",
+                    timeout,
+                    "--patch-out",
+                ])
+                .arg(&diff)
+                .output()?,
+            code,
+        )?;
+        assert_eq!(result["error"], error, "{mode}");
+        assert!(!diff.exists());
+    }
+    assert!(fs::read_to_string(f.queue.join("calls"))?.contains("|允许|Allow"));
+    Ok(())
+}

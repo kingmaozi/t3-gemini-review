@@ -21,6 +21,12 @@ fn path() -> Result<std::path::PathBuf> {
     )
 }
 impl Policy {
+    pub(crate) fn advice_timeout() -> Result<u64> {
+        if !path()?.try_exists()? {
+            return Ok(180);
+        }
+        Ok(Self::load()?.timeout_sec)
+    }
     pub fn load() -> Result<Self> {
         let p: Self = serde_json::from_reader(store::read_regular(&path()?)?)
             .map_err(|_| Error(2, "INVALID_POLICY"))?;

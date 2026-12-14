@@ -1,9 +1,11 @@
+mod advice;
 mod schema;
 use crate::{
     Error, Result,
     sandbox::{Sandbox, clip},
     store::{self, Store},
 };
+pub(crate) use advice::validate_advice;
 pub use schema::validate_result;
 use schema::{id, object, positive, text};
 use serde_json::{Value, json};
@@ -29,7 +31,7 @@ fn registry() -> Vec<Tool> {
     };
     register(
         "review_get_brief",
-        "Read the frozen review brief and up to 64 KiB of diff.",
+        "Read the task kind and brief. Review diffs are capped at 64 KiB. Advice includes mode, allowedPaths and focusFiles.",
         object(json!({"task_id":id()}), task),
         true,
         |_, t, _| brief(t),
@@ -72,12 +74,36 @@ fn registry() -> Vec<Tool> {
         "Submit review. PASS requires zero blocks, BLOCK requires at least one.",
         schema::submission(),
         false,
-        submit,
+        |store, task, args| {
+            if task.get("kind").is_some_and(|kind| kind != "review") {
+                return Err(Error(2, "Expected review task"));
+            }
+            validate_result(&args)?;
+            submit(store, task, args)
+        },
+    );
+    register(
+        "advise_submit_result",
+        "Submit a plan or a plan with a unified diff in the requested mode. Respect allowedPaths.",
+        schema::advice(),
+        false,
+        |store, task, mut args| {
+            validate_advice(task, &args)?;
+            args["kind"] = json!("advise");
+            submit(store, task, args)
+        },
     );
     tools
 }
 fn brief(task: &Value) -> Result<Value> {
-    let mut data = json!({});
+    if task["kind"] == "advise" {
+        return Ok(
+            json!({"taskId":task["taskId"], "kind":"advise","mode":task["mode"],
+            "repo":task["repo"],"head":task["head"],"brief":task["brief"],
+            "allowedPaths":task["allowedPaths"],"focusFiles":task["focusFiles"]}),
+        );
+    }
+    let mut data = json!({"kind":"review"});
     for key in [
         "taskId",
         "repo",
@@ -105,7 +131,6 @@ fn brief(task: &Value) -> Result<Value> {
     Ok(data)
 }
 fn submit(store: &Store, task: &Value, mut args: Value) -> Result<Value> {
-    validate_result(&args)?;
     let id = task["taskId"].as_str().ok_or(Error(2, "Task mismatch"))?;
     let time = std::process::Command::new("/bin/date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
@@ -115,7 +140,11 @@ fn submit(store: &Store, task: &Value, mut args: Value) -> Result<Value> {
     }
     args["submittedAt"] = json!(String::from_utf8_lossy(&time.stdout).trim());
     store::atomic(&store.path(id, true)?, &serde_json::to_vec_pretty(&args)?)?;
-    Ok(json!({"ok":true,"task_id":id,"verdict":args["verdict"]}))
+    if args["kind"] == "advise" {
+        Ok(json!({"ok":true,"task_id":id,"kind":"advise","mode":args["mode"]}))
+    } else {
+        Ok(json!({"ok":true,"task_id":id,"verdict":args["verdict"]}))
+    }
 }
 fn call(tools: &[Tool], mut params: Value) -> Result<Value> {
     let tool = tools

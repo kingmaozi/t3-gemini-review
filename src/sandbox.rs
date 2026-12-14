@@ -52,6 +52,16 @@ fn check(rel: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_target(rel: &str) -> Result<()> {
+    if rel.trim() != rel
+        || rel.contains(char::is_control)
+        || rel.split('/').any(|part| part.is_empty() || part == ".")
+    {
+        return Err(FORBIDDEN);
+    }
+    check(rel)
+}
+
 pub struct Sandbox {
     root: PathBuf,
     dir: File,

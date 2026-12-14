@@ -96,12 +96,14 @@ fn protocols_and_tools() -> Test {
     assert_eq!(r[0]["protocolVersion"], "2025-06-18");
     assert_eq!(r[1], json!({}));
     let tools = r[2]["tools"].as_array().ok_or("tools")?;
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     for tool in tools {
+        let readonly =
+            tool["name"] != "review_submit_result" && tool["name"] != "advise_submit_result";
         assert_eq!(
-            tool["annotations"]["readOnlyHint"],
-            tool["name"] != "review_submit_result"
-        )
+            tool["annotations"],
+            json!({"readOnlyHint":readonly,"destructiveHint":false,"idempotentHint":true})
+        );
     }
     let brief = content(&r[3])?;
     assert!(brief.get("repoRoot").is_none());
@@ -308,4 +310,291 @@ fn rejects_invalid_task_binding_and_queue_symlinks() -> Test {
         assert_eq!(reply["isError"], true);
     }
     Ok(())
+}
+
+fn advice(mode: &str) -> Value {
+    json!({"mode":mode,"summary":"blueprint",
+        "plan":[{"file":"src/lib.rs","action":"modify","symbols":["run"],"rationale":"why","key_snippet":"example"}],
+        "invariants":[],"test_cases":["empty"],"risks":[]})
+}
+
+fn submit_advice(id: &Value, args: Value) -> Value {
+    let mut req = call("submit_result", id, args);
+    req["params"]["name"] = json!("advise_submit_result");
+    req
+}
+
+fn advice_task(f: &Fixture, mode: &str) -> Test<Value> {
+    output(
+        f.cli("advise")
+            .args([
+                "--brief",
+                "design",
+                "--mode",
+                mode,
+                "--allow-path",
+                "src/",
+                "--allow-path",
+                "README.md",
+                "--focus",
+                "src/lib.rs",
+                "--dry-run",
+            ])
+            .output()?,
+        0,
+    )
+}
+
+#[test]
+fn advice_brief_sandbox_and_submissions() -> Test {
+    let f = Fixture::new()?;
+    fs::write(f.repo.join("readme"), "example\n")?;
+    for mode in ["plan", "patch"] {
+        let task = advice_task(&f, mode)?;
+        let id = &task["taskId"];
+        let mut args = advice(mode);
+        if mode == "patch" {
+            args["patch"] = json!(
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+new\n--- a/README.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+            );
+        }
+        let r = exchange(
+            &f,
+            vec![
+                call("get_brief", id, json!({})),
+                call("read_file", id, json!({"rel_path":"readme"})),
+                call("read_file", id, json!({"rel_path":"../policy.json"})),
+                submit_advice(id, args.clone()),
+            ],
+        )?;
+        let brief = content(&r[0])?;
+        for key in [
+            "kind",
+            "mode",
+            "repo",
+            "head",
+            "taskId",
+            "brief",
+            "allowedPaths",
+            "focusFiles",
+        ] {
+            assert_eq!(brief.get(key).ok_or("missing brief field")?, &task[key]);
+        }
+        assert!(brief.get("repoRoot").is_none());
+        assert_eq!(r[1]["content"][0]["text"], "L1: example\n");
+        assert_eq!(r[2]["isError"], true);
+        assert_eq!(content(&r[3])?["mode"], mode);
+        let path = f
+            .queue
+            .join("results")
+            .join(format!("{}.json", id.as_str().ok_or("id")?));
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(saved["submittedAt"].is_string());
+        assert_eq!(saved["kind"], "advise");
+        assert_eq!(saved["task_id"], *id);
+        assert_eq!(saved["patch"], args["patch"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn advice_rejects_wrong_kind_mode_and_schema() -> Test {
+    let f = Fixture::new()?;
+    let review = output(f.cli("pack").output()?, 0)?;
+    let plan = advice_task(&f, "plan")?;
+    let patch = advice_task(&f, "patch")?;
+    let id = &plan["taskId"];
+    let mut patched = advice("plan");
+    patched["patch"] = json!("--- a/src/file\n+++ b/src/file\n");
+    let mut requests = vec![
+        submit_advice(&review["taskId"], advice("plan")),
+        call(
+            "submit_result",
+            id,
+            json!({"summary":"pass","verdict":"PASS","blocks":[],"notes":[]}),
+        ),
+        submit_advice(&patch["taskId"], advice("plan")),
+        submit_advice(&patch["taskId"], advice("patch")),
+        submit_advice(id, patched),
+        submit_advice(&json!("unknown_id"), advice("plan")),
+    ];
+    for (k, v) in [
+        ("summary", json!(" ")),
+        ("plan", json!([])),
+        ("extra", json!(true)),
+        ("risks", json!([1])),
+        ("invariants", json!(null)),
+        ("test_cases", json!("test")),
+    ] {
+        let mut args = advice("plan");
+        args[k] = v;
+        requests.push(submit_advice(id, args));
+    }
+    for (k, v) in [
+        ("file", json!(" ")),
+        ("action", json!("rename")),
+        ("symbols", json!([false])),
+        ("rationale", json!("")),
+        ("extra", json!(1)),
+        ("key_snippet", json!([])),
+    ] {
+        let mut args = advice("plan");
+        args["plan"][0][k] = v;
+        requests.push(submit_advice(id, args));
+    }
+    for reply in exchange(&f, requests)? {
+        assert_eq!(reply["isError"], true, "{reply}");
+    }
+    assert_eq!(fs::read_dir(f.queue.join("results"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn advice_rejects_unsafe_and_out_of_scope_paths() -> Test {
+    let f = Fixture::new()?;
+    let task = advice_task(&f, "patch")?;
+    let mut requests = Vec::new();
+    for bad in [
+        "",
+        "no headers",
+        "--- /dev/null\n+++ /dev/null",
+        "--- a/other\n+++ b/src/ok",
+        "diff --git a/src/x b/src2/x",
+        "diff --git a/README.md.bak b/src/ok",
+        "+++ b/src/.env.local",
+        "--- a/src/Foo.PEM",
+        "+++ b/src/t.key",
+        "+++ b/src/.git/config",
+        "+++ b/src/../other",
+        "+++ b/src/x\0y",
+        "+++ b//src/x",
+        "+++ b/src/./x",
+        "+++ b/src//x",
+        "+++ b/src/dir\\x",
+        "+++ b/src/ok\n+++ b/other",
+        "+++ b/src/ok\nrename to other",
+        "+++ b/src/ok\ncopy from src/.env",
+        "+++ b/src/ok\n+++ \"b/bad\"",
+        "+++ b/src/ok\ndiff --git \"a/other\" \"b/other\"",
+    ] {
+        let mut args = advice("patch");
+        args["patch"] = json!(bad);
+        requests.push(submit_advice(&task["taskId"], args));
+    }
+    for reply in exchange(&f, requests)? {
+        assert_eq!(reply["isError"], true, "{reply}");
+    }
+    assert_eq!(fs::read_dir(f.queue.join("results"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_review_and_empty_advice_allowlist() -> Test {
+    let f = Fixture::new()?;
+    let mut review = output(f.cli("pack").output()?, 0)?;
+    review.as_object_mut().ok_or("review")?.remove("kind");
+    let id = &review["taskId"];
+    fs::write(
+        f.queue
+            .join("tasks")
+            .join(format!("{}.json", id.as_str().ok_or("id")?)),
+        review.to_string(),
+    )?;
+    let task = output(
+        f.cli("advise")
+            .args(["--mode", "patch", "--brief", "request", "--dry-run"])
+            .output()?,
+        0,
+    )?;
+    let mut ok = advice("patch");
+    ok["patch"] =
+        json!("diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-x\n+y\n");
+    let mut bad = advice("patch");
+    bad["patch"] = json!("diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/.git/config\n");
+    let r = exchange(
+        &f,
+        vec![
+            call("get_brief", id, json!({})),
+            call(
+                "submit_result",
+                id,
+                json!({"verdict":"PASS","summary":"ok","blocks":[],"notes":[]}),
+            ),
+            submit_advice(&task["taskId"], bad),
+            submit_advice(&task["taskId"], ok),
+        ],
+    )?;
+    assert_eq!(content(&r[0])?["kind"], "review");
+    assert_eq!(content(&r[1])?["verdict"], "PASS");
+    assert_eq!(r[2]["isError"], true);
+    assert_eq!(content(&r[3])?["mode"], "patch");
+    Ok(())
+}
+
+fn reject_ambiguous_headers(headers: &[&str], restrict_to_src: bool) -> Test {
+    let f = Fixture::new()?;
+    let mut cmd = f.cli("advise");
+    cmd.args(["--mode", "patch", "--brief", "check paths", "--dry-run"]);
+    if restrict_to_src {
+        cmd.args(["--allow-path", "src"]);
+    }
+    let task = output(cmd.output()?, 0)?;
+    let requests = headers
+        .iter()
+        .map(|header| {
+            let mut args = advice("patch");
+            let hunk = if header.starts_with("--- /dev/null\n") {
+                "@@ -0,0 +1 @@\n+new\n"
+            } else {
+                "@@ -1 +1 @@\n-old\n+new\n"
+            };
+            args["patch"] = json!(format!("{header}\n{hunk}"));
+            submit_advice(&task["taskId"], args)
+        })
+        .collect();
+    for (header, reply) in headers.iter().zip(exchange(&f, requests)?) {
+        assert_eq!(reply["isError"], true, "{header}: {reply}");
+    }
+    assert_eq!(fs::read_dir(f.queue.join("results"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn advice_rejects_timestamped_sensitive_destinations_in_allowed_dir() -> Test {
+    reject_ambiguous_headers(
+        &[
+            "--- /dev/null\n+++ b/src/evil.pem 2026-01-01",
+            "--- /dev/null\n+++ b/src/evil.pem 2026-01-01\t12:34:56 +0000",
+            "--- /dev/null\n+++ b/src/.git 2026-01-01",
+            "--- /dev/null\n+++ b/src/evil.key 2026-01-01 12:34:56 +0000",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn advice_rejects_timestamped_exact_names_without_allowlist() -> Test {
+    reject_ambiguous_headers(
+        &[
+            "--- /dev/null\n+++ b/config.toml 2026-01-01",
+            "--- a/.npmrc 2026-01-01\n+++ b/ok",
+            "--- a/.pypirc 2026-01-01\n+++ b/ok",
+            "--- a/.cc-connect-data 2026-01-01\n+++ b/ok",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn advice_rejects_ambiguous_git_and_extended_headers() -> Test {
+    reject_ambiguous_headers(
+        &[
+            "diff --git a/src/evil.pem 2026-01-01 b/src/ok",
+            "diff --git a/src/ok b/src/evil.key 2026-01-01",
+            "diff --git a/src/ok b/src/new\nrename to src/.git 2026-01-01",
+            "diff --git a/src/ok b/src/new\ncopy from src/.npmrc 2026-01-01",
+        ],
+        true,
+    )
 }

@@ -1,3 +1,4 @@
+mod advice;
 use crate::{
     Error, Result,
     cua::{self, Driver},
@@ -17,6 +18,7 @@ use std::{
 const BAD_ARGS: Error = Error(2, "INVALID_ARGUMENTS");
 const BAD_GATE: Error = Error(2, "INVALID_GATE_OUTPUT");
 struct Options {
+    advice: advice::Advice,
     cwd: PathBuf,
     author: String,
     round: u8,
@@ -29,8 +31,9 @@ struct Options {
     out: Option<PathBuf>,
 }
 impl Options {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+    fn parse(mut args: impl Iterator<Item = String>, advise: bool) -> Result<Self> {
         let mut opt = Self {
+            advice: advice::Advice::default(),
             cwd: env::current_dir()?,
             author: String::new(),
             round: 1,
@@ -53,16 +56,27 @@ impl Options {
                     .ok_or(BAD_ARGS)
             };
             match key {
-                "--feature" | "--complex" | "--final" | "--release" if !item.contains('=') => {
+                "--feature" | "--complex" | "--final" | "--release"
+                    if !advise && !item.contains('=') =>
+                {
                     opt.flags.push(item)
                 }
                 "--dry-run" if !item.contains('=') => opt.dry_run = true,
+                "--mode" if advise => opt.advice.mode = value()?,
+                "--allow-path" if advise => {
+                    let path = value()?;
+                    opt.advice
+                        .allowed
+                        .push(path.strip_suffix('/').unwrap_or(&path).to_owned());
+                }
+                "--focus" if advise => opt.advice.focus.push(value()?),
+                "--patch-out" if advise => opt.advice.patch_out = Some(value()?.into()),
                 "--cwd" => opt.cwd = value()?.into(),
-                "--author" => {
+                "--author" if !advise => {
                     has_author = true;
                     opt.author = value()?.trim().to_ascii_lowercase()
                 }
-                "--round" => opt.round = value()?.parse().map_err(|_| BAD_ARGS)?,
+                "--round" if !advise => opt.round = value()?.parse().map_err(|_| BAD_ARGS)?,
                 "--timeout" => {
                     let d = Duration::try_from_secs_f64(value()?.parse().map_err(|_| BAD_ARGS)?)
                         .map_err(|_| BAD_ARGS)?;
@@ -71,9 +85,9 @@ impl Options {
                     }
                     opt.timeout = Some(d)
                 }
-                "--inline-diff" => opt.inline = Some(value()?.into()),
+                "--inline-diff" if !advise => opt.inline = Some(value()?.into()),
                 "--brief" => opt.brief = Some(value()?),
-                "--base" => opt.base = Some(value()?),
+                "--base" if !advise => opt.base = Some(value()?),
                 "--out" => opt.out = Some(value()?.into()),
                 _ => return Err(BAD_ARGS),
             }
@@ -84,7 +98,7 @@ impl Options {
         opt.cwd = opt.cwd.canonicalize()?;
         if !opt.cwd.is_dir()
             || !(1..=3).contains(&opt.round)
-            || opt.author.is_empty()
+            || (!advise && opt.author.is_empty())
             || !opt.author.bytes().all(|b| b.is_ascii_lowercase())
         {
             return Err(BAD_ARGS);
@@ -166,7 +180,7 @@ impl Options {
             .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
             .transpose()?;
         let paths = secret_scan::scan(&diff, files.as_deref().unwrap_or_default())?;
-        let task = json!({"taskId":id,"repoRoot":info["repoRoot"],"repo":info["repo"],"head":info["head"],"base":info["base"],
+        let task = json!({"taskId":id,"kind":"review","repoRoot":info["repoRoot"],"repo":info["repo"],"head":info["head"],"base":info["base"],
             "snapshotHash":info["snapshotHash"],"author":self.author,"round":self.round,"lane":info["lane"],
             "files":files.unwrap_or(paths),"reviewHints":info.get("reviewPromptHints").cloned().unwrap_or_else(||json!([])),
             "reReviewNote":info["reReviewNote"],"brief":self.brief.as_deref().unwrap_or("只读审查本次改动及受影响调用链，先核对测试差异，按证据区分 BLOCK 与 NOTE。"),"diff":diff});
@@ -281,12 +295,15 @@ pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
             },
         );
     }
-    if !matches!(command.as_str(), "pack" | "run") {
+    if !matches!(command.as_str(), "pack" | "run" | "advise") {
         return Err(BAD_ARGS);
     }
-    let opt = Options::parse(args)?;
+    let opt = Options::parse(args, command == "advise")?;
     let id = store::nonce()?;
     let store = Store::open()?;
+    if command == "advise" {
+        return opt.advice.execute(&opt, &store, &id);
+    }
     let mut task = opt.pack(&store, &id)?;
     if command == "pack" {
         return Ok((0, task));
@@ -300,7 +317,7 @@ pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
     let timeout = opt
         .timeout
         .unwrap_or(Duration::from_secs(policy.timeout_sec));
-    let mut result = cua::run(&driver, &store, &id, timeout)?;
+    let mut result = cua::run(&driver, &store, &task, timeout)?;
     if let Some(path) = opt.out {
         store::atomic(&path, report(&task, &result).as_bytes())?
     }
