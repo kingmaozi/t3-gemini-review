@@ -19,7 +19,7 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
 ## 一、默认开启的三种模式
 
 ### 1. `gemini-review`：全量承接 coding + frontend 独立盲审（本地 AGY Neon high 仅作备用）
-- **总开关**：`/Users/longxiaking/.t3/hub/gemini-review-policy.json`（默认全量开启：`enabled: true`、`allowRedHard: true`、`allowRelease: true`、`maxRound: 3`、`timeoutSec: 360`）。
+- **总开关**：`/Users/longxiaking/.t3/hub/gemini-review-policy.json`（默认全量开启：`enabled: true`、`allowRedHard: true`、`allowRelease: true`、`maxRound: 3`、`timeoutSec: 480`）。
 - **默认原则**：能用 `gemini-review` 与 `Worker Fusion` 优先用这两个，本地 `AGY Neon high` 子代理彻底退居纯备用。
 - **触发方式**：凡 `coding (Astra)` 全量（常规 R1–R3 / `RED_HARD` / `--release`）、`frontend (Astra)` 视图与视觉复核，以及 `worker` 主审连续 2 败回落 Neon 时，统一优先派 `gemini-review` 子代理（主 `muse/muse-ember-1.1 max` / 备 `claudeAgent/opencode-go/deepseek-v4.1-flash[1m] max`）执行（注意：若 `frontend` 本轮实际降级由备用 Neon 写码，跑 `t3-gate.mjs` 必须加 `--co-author neon --no-gemini-app`，强制直走 `AGY Opus 5.5 high` 并彻底排除 Neon 备用与外援）：
   ```bash
@@ -71,7 +71,7 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
        --out /tmp/audit_domain1.md
      ```
   3. **第三段（Ember 落地核实去噪）**：等全部 `audit` 退出后，对照源码核实 Neon 报出的每条 `BLOCK` / `NOTE` 的 `file:line` 与逻辑前提，过滤误报，汇总成按 P0/P1 排序的实锤清单交回主会话。
-- **零新弹窗保证**：`audit` 复用了已授权的 6 个只读 MCP 工具与 `review_submit_result` Schema，不新增工具名。遇 `exit 11` 立即停手脱敏；遇其他非 `0` 退出先重试 1 次，仍失败再降级由 `explorer` 自查并明示未走 Neon 深挖。
+- **零新弹窗保证**：`audit` 复用了已授权的 6 个只读 MCP 工具与 `review_submit_result` Schema，不新增工具名。遇 `exit 11` 立即停手脱敏；若因宿主 shell 超时（如 300s）或 CLI `exit 4` 退出，先检查 `~/.t3/run/gemini-review/results/` 是否已落盘同任务 JSON（已落盘直接复用不重跑）；确未落盘则原会话重试 1 次，连续 2 败再降级由 `explorer` 自查并明示未走 Neon 深挖。
 
 ## 二、日常运维与退出码速查
 
