@@ -24,7 +24,7 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let info = fs::symlink_metadata(path)?;
     if !info.is_dir() {

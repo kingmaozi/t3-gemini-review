@@ -1,10 +1,11 @@
-use super::timing;
+use super::{remaining, timing};
 use crate::{
     Error, Result,
     store::{self, Store},
 };
 use serde_json::{Value, json};
 use std::{
+    env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -13,27 +14,30 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub struct DispatchLock {
+pub struct FileLock {
     path: PathBuf,
     file: File,
 }
 
-// Only serialize inode comparison and removal. A stale guard can coexist
-// with a successor but must never unlink the successor's lock.
-fn remove_owned(path: &Path, file: &File) -> io::Result<()> {
+pub type DispatchLock = FileLock;
+pub type SlotLock = FileLock;
+
+fn owns(path: &Path, file: &File) -> io::Result<bool> {
     let held = file.metadata()?;
-    if let Ok(current) = fs::symlink_metadata(path)
-        && (held.dev(), held.ino()) == (current.dev(), current.ino())
-    {
+    Ok(fs::symlink_metadata(path)
+        .is_ok_and(|current| (held.dev(), held.ino()) == (current.dev(), current.ino())))
+}
+
+// A reaper that opened the old inode must never unlink its successor.
+fn remove_owned(path: &Path, file: &File) -> io::Result<()> {
+    if owns(path, file)? {
         fs::remove_file(path)?;
     }
     Ok(())
 }
-impl Drop for DispatchLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
-        if self.file.lock().is_ok() {
-            let _ = remove_owned(&self.path, &self.file);
-        }
+        let _ = remove_owned(&self.path, &self.file);
     }
 }
 fn dead(pid: i32) -> bool {
@@ -90,41 +94,117 @@ fn recover(path: &Path, stale: Duration) -> Result<bool> {
     Ok(false)
 }
 
-pub fn acquire(store: &Store, id: &str) -> Result<DispatchLock> {
-    let timeout = timing("LOCK_TIMEOUT", 30000)?;
+fn acquire_any(paths: &[PathBuf], id: &str, deadline: Instant, timeout: Error) -> Result<FileLock> {
     let stale = timing("LOCK_STALE", 60000)?;
-    let start = Instant::now();
-    let path = store.home.join("dispatch.lock");
     loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                let mut guard = DispatchLock { path, file };
-                let owner = json!({"pid":std::process::id(),"taskId":id,"createdAtMs":now()});
-                guard.file.write_all(&serde_json::to_vec(&owner)?)?;
-                // A persistent generation marker avoids relying on filesystem mtime granularity.
-                store::atomic(&store.home.join("current"), id.as_bytes())?;
-                return Ok(guard);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let recovered = recover(&path, stale)?;
-                let remaining = timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Err(Error(4, "DISPATCH_LOCK_TIMEOUT"));
+        let mut retry = false;
+        for path in paths {
+            let file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    retry |= recover(path, stale)?;
+                    continue;
                 }
-                if !recovered {
-                    thread::sleep(remaining.min(Duration::from_millis(50)))
+                Err(_) => return Err(Error(5, "INVALID_DISPATCH_LOCK")),
+            };
+            // Keep the advisory lock throughout ownership. A review can legitimately
+            // outlast LOCK_STALE, which only permits reclaiming unheld files.
+            match file.try_lock() {
+                Ok(()) => (),
+                Err(fs::TryLockError::WouldBlock) => {
+                    retry = true;
+                    continue;
                 }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             }
-            Err(_) => return Err(Error(5, "INVALID_DISPATCH_LOCK")),
+            if !owns(path, &file)? {
+                retry = true;
+                continue;
+            }
+            let mut guard = FileLock {
+                path: path.clone(),
+                file,
+            };
+            let owner = json!({"pid":std::process::id(),"taskId":id,"createdAtMs":now()});
+            guard.file.write_all(&serde_json::to_vec(&owner)?)?;
+            return Ok(guard);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(timeout);
+        }
+        if !retry {
+            thread::sleep(left.min(Duration::from_millis(50)));
+            if Instant::now() >= deadline {
+                return Err(timeout);
+            }
         }
     }
+}
+
+pub fn acquire_slot(store: &Store, id: &str, deadline: Instant) -> Result<SlotLock> {
+    let count = match env::var("T3_GEMINI_REVIEW_MAX_CONCURRENT") {
+        Err(env::VarError::NotPresent) => 5,
+        value => value
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .ok_or(Error(2, "INVALID_CONCURRENCY"))?,
+    };
+    let dir = store.home.join("slots");
+    store::private_dir(&dir)?;
+    let paths: Vec<_> = (0..count)
+        .map(|n| dir.join(format!("slot-{n}.lock")))
+        .collect();
+    acquire_any(&paths, id, deadline, Error(4, "REVIEW_TIMEOUT"))
+}
+
+pub fn acquire(store: &Store, id: &str, deadline: Instant) -> Result<DispatchLock> {
+    let wait = timing("LOCK_TIMEOUT", 120000)?;
+    let left = remaining(deadline)?;
+    let (until, error) = if wait < left {
+        (Instant::now() + wait, Error(4, "DISPATCH_LOCK_TIMEOUT"))
+    } else {
+        (deadline, Error(4, "REVIEW_TIMEOUT"))
+    };
+    let guard = acquire_any(&[store.home.join("dispatch.lock")], id, until, error)?;
+    // A persistent generation marker avoids relying on filesystem mtime granularity.
+    store::atomic(&store.home.join("current"), id.as_bytes())?;
+    Ok(guard)
 }
 pub fn current(store: &Store, id: &str) -> bool {
     !store.home.join("dispatch.lock").exists()
         && fs::read(store.home.join("current")).is_ok_and(|s| s == id.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_guard_survives_expiry_and_preserves_successor() -> Result<()> {
+        let path = store::Temp(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(store::nonce()?),
+        );
+        let guard = acquire_any(
+            std::slice::from_ref(&path.0),
+            "slot-owner",
+            Instant::now() + Duration::from_secs(1),
+            Error(4, "REVIEW_TIMEOUT"),
+        )?;
+        fs::write(&path.0, br#"{"createdAtMs":1}"#)?;
+        assert!(!recover(&path.0, Duration::ZERO)?);
+        store::atomic(&path.0, b"successor")?;
+        drop(guard);
+        assert_eq!(fs::read(&path.0)?, b"successor");
+        Ok(())
+    }
 }

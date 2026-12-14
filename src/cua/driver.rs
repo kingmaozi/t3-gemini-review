@@ -30,7 +30,7 @@ impl Driver {
     pub fn call(&self, tool: &str, mut args: Value, timeout: Duration) -> Result<Value> {
         match tool {
             "click" | "type_text" | "invoke_menu" => args["delivery_mode"] = json!("background"),
-            "list_windows" | "get_window_state" => {}
+            "list_windows" | "get_window_state" | "set_value" => {}
             _ => return Err(Error(5, "UNSUPPORTED_AX_ACTION")),
         }
         let mut child = Command::new(&self.0)
@@ -94,10 +94,13 @@ impl Driver {
         Ok(result)
     }
     pub fn window(&self, session: &str) -> Result<Value> {
+        self.window_with_timeout(session, LIMIT)
+    }
+    pub(super) fn window_with_timeout(&self, session: &str, timeout: Duration) -> Result<Value> {
         let listing = self.call(
             "list_windows",
             json!({"app":"Gemini","session":session}),
-            LIMIT,
+            timeout,
         )?;
         let windows = listing
             .as_array()
@@ -150,6 +153,8 @@ impl Driver {
         args["query"] = json!(query);
         args["tree_format"] = json!("both");
         args["include_screenshot"] = json!(false);
+        // Leave time for the child to serialize the AX tree and exit.
+        args["timeout_ms"] = json!(timeout.as_millis().saturating_sub(500).clamp(100, 5000));
         Ok(Snapshot(self.call("get_window_state", args, timeout)?))
     }
 }
@@ -161,6 +166,16 @@ impl Snapshot {
     pub fn find(&self, needle: &str) -> Option<&str> {
         self.rows().find(|s| s.contains(needle))
     }
+    pub fn by_role(&self, role: &str) -> Option<&str> {
+        self.rows().find(|row| {
+            Self::indexed_row(row).is_some_and(|(_, fields)| {
+                fields
+                    .split(|c: char| c.is_whitespace() || matches!(c, '[' | '(' | '=' | '{' | ':'))
+                    .next()
+                    == Some(role)
+            })
+        })
+    }
     pub fn by_id(&self, id: &str) -> Option<&str> {
         self.rows().find(|s| {
             s.split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | '{'))
@@ -171,22 +186,44 @@ impl Snapshot {
                 })
         })
     }
+    fn indexed_row(row: &str) -> Option<(u64, &str)> {
+        let (_, indexed) = row.split_once('[')?;
+        let (index, fields) = indexed.split_once(']')?;
+        Some((index.parse().ok()?, fields.trim_start()))
+    }
+    fn element(&self, index: u64) -> Option<&Value> {
+        self.0["elements"].as_array()?.iter().find(|e| {
+            let value = e.get("element_index").unwrap_or(&e["index"]);
+            value == index || value.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(index)
+        })
+    }
+    pub fn input_value(&self) -> Option<&str> {
+        let row = self.by_role("AXTextArea")?;
+        let (index, fields) = Self::indexed_row(row)?;
+        if let Some(value) = self.element(index).and_then(|e| e["value"].as_str()) {
+            return Some(value);
+        }
+        let rest = fields.strip_prefix("AXTextArea")?;
+        let value = rest
+            .trim_start()
+            .strip_prefix('=')
+            .or_else(|| {
+                rest.split_once("value=")
+                    .or_else(|| rest.split_once("value: "))
+                    .map(|(_, text)| text)
+            })
+            .map(|text| text.trim().trim_matches(['"', '\'', ']', ')']));
+        value.or_else(|| rest.contains("@t3-gemini-review").then_some(rest))
+    }
+    pub fn complete(&self) -> bool {
+        self.0["truncated"] != true && self.0["degraded_reason"].is_null()
+    }
     pub fn token(&self, row: &str) -> Result<String> {
-        let index = row
-            .split_once('[')
-            .and_then(|(_, s)| s.split_once(']'))
-            .and_then(|(s, _)| s.parse::<u64>().ok())
-            .ok_or(Error(5, "AX_TARGET_UNAVAILABLE"))?;
-        if let Some(elements) = self.0["elements"].as_array()
-            && let Some(t) = elements
-                .iter()
-                .find(|e| {
-                    let value = e.get("element_index").unwrap_or(&e["index"]);
-                    value == index
-                        || value.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(index)
-                })
-                .and_then(|e| e["element_token"].as_str())
-                .filter(|s| !s.is_empty())
+        let (index, _) = Self::indexed_row(row).ok_or(Error(5, "AX_TARGET_UNAVAILABLE"))?;
+        if let Some(t) = self
+            .element(index)
+            .and_then(|e| e["element_token"].as_str())
+            .filter(|s| !s.is_empty())
         {
             return Ok(t.to_owned());
         }
@@ -195,5 +232,36 @@ impl Snapshot {
             .filter(|s| !s.is_empty())
             .ok_or(Error(5, "AX_TARGET_UNAVAILABLE"))?;
         Ok(format!("{snap}:{index}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_uses_truncation_and_degradation_flags() {
+        let mut view = Snapshot(json!({"elements_complete":false,"truncated":false,
+            "truncation_reason":null,"degraded_reason":null}));
+        assert!(view.complete());
+        view.0["truncated"] = json!(true);
+        assert!(!view.complete());
+        view.0["truncated"] = json!(false);
+        view.0["degraded_reason"] = json!("incomplete walk");
+        assert!(!view.complete());
+    }
+
+    #[test]
+    fn input_ignores_titles_scroll_values_and_longer_roles() -> Result<()> {
+        let view = Snapshot(json!({
+            "tree_markdown": "[1] AXButton \"讨论 AXTextArea\"\n[2] AXScrollArea = \"AXTextArea\"\n[3] AXTextAreaExtra\n  [309] AXTextArea = \"draft\"",
+            "snapshot_id":"s00000001"
+        }));
+        assert_eq!(view.input_value(), Some("draft"));
+        let row = view
+            .by_role("AXTextArea")
+            .ok_or(Error(5, "missing input"))?;
+        assert_eq!(view.token(row)?, "s00000001:309");
+        Ok(())
     }
 }

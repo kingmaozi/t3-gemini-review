@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output},
 };
@@ -36,9 +35,6 @@ impl Fixture {
             fixture.dir.join("change.diff"),
             "+++ b/src/lib.rs\n+added\n",
         )?;
-        let driver = fixture.dir.join("driver");
-        fs::write(&driver, include_str!("driver.sh"))?;
-        fs::set_permissions(driver, fs::Permissions::from_mode(0o700))?;
         Ok(fixture)
     }
     pub fn command(&self, binary: &str) -> Command {
@@ -48,9 +44,14 @@ impl Fixture {
             .env("T3_GEMINI_REVIEW_HOME", &self.queue)
             .env("T3_GEMINI_REVIEW_POLICY_PATH", self.dir.join("policy.json"))
             .env("T3_GATE_BIN", self.dir.join("gate.mjs"))
-            .env("CUA_DRIVER_BIN", self.dir.join("driver"))
+            .env(
+                "CUA_DRIVER_BIN",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/driver.sh"),
+            )
             .env("MOCK_MCP", env!("CARGO_BIN_EXE_gemini-review-mcp"))
             .env("MOCK_MODE", "pass")
+            .env_remove("T3_GEMINI_REVIEW_MAX_CONCURRENT")
+            .env("T3_GEMINI_REVIEW_UI_RETRY_MS", "400")
             .env("T3_GEMINI_REVIEW_POLL_MS", "10")
             .env("T3_GEMINI_REVIEW_SETTLE_MS", "15")
             .env("T3_GEMINI_REVIEW_LOCK_STALE_MS", "60000")
