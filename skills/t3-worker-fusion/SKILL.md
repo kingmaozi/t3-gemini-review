@@ -18,7 +18,7 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
 
 ### 1. `gemini-review`：Astra 编码自动盲审
 - **总开关**：`/Users/longxiaking/.t3/hub/gemini-review-policy.json`（默认已开启 `enabled: true`；`allowRedHard: false`、`allowRelease: false`、`maxRound: 2`、`timeoutSec: 360`）。
-- **触发方式**：运行 `node ~/.t3/bin/t3-gate.mjs --cwd <repo> --author gpt --round <1|2>`，命中常规 Astra 编码时门禁输出 `gemini-app/neon-task`，主会话派 `gemini-review` 子代理（主 `claudeAgent/opencode-go/deepseek-v4.1-flash[1m] max` / 备 `muse/muse-ember-1.1 max`）执行：
+- **触发方式**：运行 `node ~/.t3/bin/t3-gate.mjs --cwd <repo> --author gpt --round <1|2>`，命中常规 Astra 编码时门禁输出 `gemini-app/neon-task`，主会话派 `gemini-review` 子代理（主 `muse/muse-ember-1.1 max` / 备 `claudeAgent/opencode-go/deepseek-v4.1-flash[1m] max`）执行：
   ```bash
   /Users/longxiaking/.t3/bin/t3-gemini-review run \
     --cwd <repo> --author gpt --round <1|2> [--base <ref>] [--feature] [--complex] [--out <report.md>]
@@ -26,7 +26,7 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
 - **高危保底与自动降级**：`RED_HARD`（资金/鉴权/密钥）、`--release`、R3 终审保留本地 AGY Neon high；CLI 返回退出码 `3 / 4 / 5 / 11` 时，自动无缝回落本地 `antigravity/gemini-4-neon high`（再不可用回落 `DeepSeek V4.1 Flash max`）。
 
 ### 2. Worker Fusion：`worker` 事前蓝图 + 打回飞刀
-默认对 `worker`（主 CC DeepSeek V4.1 Flash max / 备 Ember 1.1 max）生效，提升复杂实现一次成型率：
+默认对 `worker`（主 Ember 1.1 max / 备 CC DeepSeek V4.1 Flash max）生效，提升复杂实现一次成型率：
 
 - **动笔前借脑（防打回 · `--mode plan`）**：遇到多文件联动、复杂边界或陌生模块时先拿精准实施蓝图：
   ```bash
