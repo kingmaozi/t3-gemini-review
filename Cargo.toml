@@ -1,0 +1,37 @@
+[package]
+name = "t3-gemini-review"
+version = "0.1.0"
+edition = "2024"
+description = "Gemini task review relay and stdio MCP server"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "gemini-review-mcp"
+path = "src/bin/gemini-review-mcp.rs"
+
+[[bin]]
+name = "t3-gemini-review"
+path = "src/bin/t3-gemini-review.rs"
+
+# Zero-trust gate: weakening any lint here must be reviewed in PR.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "forbid"
+expect_used = "forbid"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+redundant_clone = "deny"
+clone_on_copy = "deny"
