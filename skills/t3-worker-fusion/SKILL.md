@@ -11,7 +11,7 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
 
 ## 核心架构与红线
 
-- **零抢桌面控制权 & 原生并发**：所有驱动走本机已授权 `cua-driver call` 的 `delivery_mode: "background"`，绝不 `AXRaise`、不动鼠标、不碰剪贴板、不点会弹前台 `NSMenu` 的文件夹按钮；原子锁 `dispatch.lock` 仅锁 ~2s 点火动作，发完即释放，各任务按独立 `results/<task_id>.json` 并行等待回收——**天然支持多路并发**（多条独立 `gemini-review` / Worker Fusion 任务可直接同回合并行 `delegate_task`，无需人为串行排队，建议单机并发 3–6 路）。
+- **零抢桌面控制权 & 原生并发排队**：所有驱动走本机已授权 `cua-driver call` 的 `delivery_mode: "background"`，绝不 `AXRaise`、不动鼠标、不碰剪贴板、不点会弹前台 `NSMenu` 的文件夹按钮；内置无常驻文件锁 **5 路活跃并发槽位排队**（默认上限 `5`，可由 `T3_GEMINI_REVIEW_MAX_CONCURRENT` 配 `1..=16`，超 5 路静默排队不报超时），原子派单锁 `dispatch.lock` 串行发前清框与发后确认——**天然支持多路并发**，多条独立 `gemini-review` / Worker Fusion 任务可直接同回合并行 `delegate_task`，无需人为串行排队。
 - **全仓只读沙箱 + 结构化交卷**：`Gemini.app` 已挂接本地 MCP `t3-gemini-review`（`/Users/longxiaking/.t3/bin/gemini-review-mcp`，勾选完整文件访问权限），进程内强制 realpath 沙箱与敏感文件黑名单拦截（`.env*`、`*.pem`、`*.key`、`config.toml`、`.npmrc`、`.git/config` 等），永不直接修改业务仓库。
 - **硬同步阻塞铁律（防主会话错乱）**：`worker`、`explorer` 与 `gemini-review` 调用 `/Users/longxiaking/.t3/bin/t3-gemini-review` 时，**必须前台同步阻塞等待命令退出**（单会话内并发多域 `audit` 时用后台子进程加 `wait` 收口，同样必须等全部任务退出并回收报告后再汇报），严禁不等报告落地就提前结束回合；拿到飞刀补丁后必须在同会话内完成 `git apply --check` → 落盘 → 补反例跑绿再汇报。
 - **严禁同模/合著自审**：`worker` 若直接采纳了 Neon 的 `--mode patch` 飞刀补丁，汇报实际作者须按 `--author neon --co-author ember`（或 `--co-author ds`）交由异构 `Astra 6.3` 独立审查，同时排除 Neon 与参与合著的 worker 模型；若仅参考 `--mode plan` 蓝图大幅照搬核心设计，同样加 `--co-author neon` 避免回落至同一 Neon 自审。
@@ -26,7 +26,10 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
   /Users/longxiaking/.t3/bin/t3-gemini-review run \
     --cwd <repo> --author <实际作者> --round <1|2|3> [--base <ref>] [--feature] [--complex] [--final] [--release] [--out <report.md>]
   ```
-- **失败/失效保底（禁单次早切）**：若 `gemini-review` 子代理提前返回或首次失败（含退出码 `2 / 3 / 4 / 5`：Schema/参数错、需授权或未交卷、超时、App 未开），**必须先用 `t3_thread_send` 在原会话让其继续完成或同模型重试，严禁单次失败或提前返回就重新开始或切换模型**；仅当**连续失败 2 次**时才回落备用模型：**`frontend` 回落 `AGY Opus 5.5 high`**，其余回落本地 `antigravity/gemini-4-neon high`（再连续失败 2 次回落 `DeepSeek V4.1 Flash max`）。遇 **`exit 11`（密钥命中）严禁改派任何云端模型外发**，必须先停手清理敏感内容。
+- **失败/失效保底（禁单次早切，但防注入弹窗单次临时回落）**：
+  - **遇 `exit 3 (NEEDS_INTERACTION)`（无人值守时被 Gemini.app 防注入弹窗拦住）**：无需重试、不等待人工点击，**仅本次临时回落备用模型**（`frontend` 回落 `AGY Opus 5.5 high`，其余回落本地 `antigravity/gemini-4-neon high`），**严禁修改默认 `gemini-review` 路由**（后续任务仍优先走 `gemini-review`）。
+  - **其余提前返回或首次失败（含 `exit 2 / 4 / 5` 或 `exit 3 RESULT_NOT_SUBMITTED`）**：**必须先用 `t3_thread_send` 在原会话让其继续完成或同模型重试，严禁单次失败或提前返回就重新开始或切换模型**；仅当**连续失败 2 次**时才临时回落备用模型（`frontend` 回落 `AGY Opus 5.5 high`，其余回落本地 `antigravity/gemini-4-neon high`，再连续失败 2 次回落 `DeepSeek V4.1 Flash max`）。
+  - **遇 `exit 11`（密钥命中）**：严禁改派任何云端模型外发，必须先停手清理敏感内容。
 
 ### 2. Worker Fusion：`worker` 自主按需调用事前蓝图 / 飞刀顾问
 已安装到各 CLI 的 `skills/t3-worker-fusion` 目录，由 `worker`（主 Ember 1.1 max / 备 CC DeepSeek V4.1 Flash max）**自行判断是否需要借脑**：
@@ -88,7 +91,7 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
 |---|---|---|
 | `0` | 成功拿到强 Schema JSON 结果 | 正常解析结果 / 应用校验后补丁 |
 | `2` | 参数错误或结果 Schema 校验失败 | 首次先原会话 `t3_thread_send` 修正参数重试；连续失败 2 次再回落对应备用（`frontend` 回落 `AGY Opus 5.5 high`，其余回落本地 `AGY Neon high`）或独立实现 |
-| `3` | `NEEDS_INTERACTION`（需授权）或 `RESULT_NOT_SUBMITTED` | 首次先原会话 `t3_thread_send` 续跑/重试 1 次（确认授权或重连 MCP）；连续失败 2 次再回落对应备用（`frontend` → `AGY Opus 5.5 high`，其余 → 本地 `AGY Neon high`） |
+| `3` | `NEEDS_INTERACTION`（无人值守防注入弹窗）或 `RESULT_NOT_SUBMITTED` | `NEEDS_INTERACTION` 无需重试、不改默认路由，仅本次临时回落备用（`frontend` → `AGY Opus 5.5 high`，其余 → 本地 `AGY Neon high`）；`RESULT_NOT_SUBMITTED` 先原会话 `t3_thread_send` 续跑/重试 1 次，连续失败 2 次再回落 |
 | `4` | 超时（`REVIEW_TIMEOUT` / `DISPATCH_LOCK_TIMEOUT`） | 首次先原会话重试 1 次；连续失败 2 次再回落对应备用（`frontend` → `AGY Opus 5.5 high`，其余 → 本地 `AGY Neon high` / 独立实现） |
 | `5` | `Gemini.app` 未运行 / 非 Neon / `cua-driver` 不可用 | 首次先原会话核对/重试 1 次；连续失败 2 次再回落对应备用（`frontend` → `AGY Opus 5.5 high`，其余 → 本地 `AGY Neon high` / 独立实现） |
 | `11` | `SECRET_DETECTED` / `SENSITIVE_BRIEF` | 立即拦截停手清理敏感内容，严禁重试外发或改派任何云端模型 |

@@ -98,6 +98,24 @@ fn registry() -> Vec<Tool> {
     );
     tools
 }
+fn factual_review_hints(v: &Value) -> Value {
+    let Some(items) = v.as_array() else {
+        return json!([]);
+    };
+    const FACTUAL_PREFIX: &str = "本次微调既有测试文件";
+    let filtered: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let s = item.as_str()?.trim();
+            let rest = s.strip_prefix(FACTUAL_PREFIX)?;
+            let fact = rest
+                .split_once('：')
+                .map_or(s, |(head, _)| &s[..FACTUAL_PREFIX.len() + head.len()]);
+            Some(Value::String(fact.to_owned()))
+        })
+        .collect();
+    Value::Array(filtered)
+}
 fn brief(task: &Value) -> Result<Value> {
     if task["kind"] == "audit" {
         return Ok(json!({"taskId":task["taskId"], "kind":"audit",
@@ -127,7 +145,11 @@ fn brief(task: &Value) -> Result<Value> {
         "brief",
     ] {
         if let Some(v) = task.get(key) {
-            data[key] = v.clone()
+            data[key] = if key == "reviewHints" {
+                factual_review_hints(v)
+            } else {
+                v.clone()
+            };
         }
     }
     let diff = task["diff"].as_str().ok_or(Error(2, "Invalid task"))?;
@@ -257,5 +279,39 @@ pub fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()>
             }
             writer.flush()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brief_keeps_only_factual_review_hints() {
+        let task = json!({
+            "taskId": "0123456789abcdef0123456789abcdef",
+            "kind": "review",
+            "repo": "demo",
+            "head": "abc123",
+            "snapshotHash": "deadbeef",
+            "author": "gpt",
+            "round": 1,
+            "lane": "YELLOW",
+            "files": ["src/lib.rs"],
+            "reviewHints": [
+                "【原会话续跑与连续2败回落铁律】任何子代理提前返回或失败 1 次...",
+                "  本次微调既有测试文件(tests/a.rs(-2L)，共删 2 行)：审查首步必核查 test diff，严禁削弱或删除原有断言",
+                "跨文件改 ORM/SQL 或高基数表查询时，先用免费 Ember 30s 切出关联 Schema/索引定义与上下游调用链喂给审查员",
+                "Dots Fusion 优先省本地：能用云端 Dots 优先走 Dots",
+                "派 gemini-review 子代理执行 /Users/longxiaking/.t3/bin/t3-gemini-review run",
+                123
+            ],
+            "diff": "diff --git a/src/lib.rs b/src/lib.rs"
+        });
+        let out = brief(&task).expect("brief");
+        assert_eq!(
+            out["reviewHints"],
+            json!(["本次微调既有测试文件(tests/a.rs(-2L)，共删 2 行)"])
+        );
     }
 }
