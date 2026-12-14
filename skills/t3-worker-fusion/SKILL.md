@@ -11,7 +11,7 @@ description: "Worker Fusion 与 gemini-review 技能：将本机 macOS Gemini.ap
 
 ## 核心架构与红线
 
-- **零抢桌面控制权**：所有驱动走本机已授权 `cua-driver call` 的 `delivery_mode: "background"`，绝不 `AXRaise`、不动鼠标、不碰剪贴板、不点会弹前台 `NSMenu` 的文件夹按钮；原子锁 `dispatch.lock` 仅锁 ~2s 点火动作，发完即释放。
+- **零抢桌面控制权 & 原生并发**：所有驱动走本机已授权 `cua-driver call` 的 `delivery_mode: "background"`，绝不 `AXRaise`、不动鼠标、不碰剪贴板、不点会弹前台 `NSMenu` 的文件夹按钮；原子锁 `dispatch.lock` 仅锁 ~2s 点火动作，发完即释放，各任务按独立 `results/<task_id>.json` 并行等待回收——**天然支持多路并发**（多条独立 `gemini-review` / Worker Fusion 任务可直接同回合并行 `delegate_task`，无需人为串行排队，建议单机并发 3–6 路）。
 - **全仓只读沙箱 + 结构化交卷**：`Gemini.app` 已挂接本地 MCP `t3-gemini-review`（`/Users/longxiaking/.t3/bin/gemini-review-mcp`，勾选完整文件访问权限），进程内强制 realpath 沙箱与敏感文件黑名单拦截（`.env*`、`*.pem`、`*.key`、`config.toml`、`.npmrc`、`.git/config` 等），永不直接修改业务仓库。
 - **硬同步阻塞铁律（防主会话错乱）**：`worker` 与 `gemini-review` 调用 `/Users/longxiaking/.t3/bin/t3-gemini-review` 时，**必须前台同步阻塞等待命令退出**，严禁后台挂起或不等蓝图/飞刀落地就提前结束回合；拿到飞刀补丁后必须在同会话内完成 `git apply --check` → 落盘 → 补反例跑绿再汇报。
 - **严禁同模/合著自审**：`worker` 若直接采纳了 Neon 的 `--mode patch` 飞刀补丁，汇报实际作者须按 `--author neon --co-author ember`（或 `--co-author ds`）交由异构 `Astra 6.3` 独立审查，同时排除 Neon 与参与合著的 worker 模型；若仅参考 `--mode plan` 蓝图大幅照搬核心设计，同样加 `--co-author neon` 避免回落至同一 Neon 自审。
