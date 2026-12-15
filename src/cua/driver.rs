@@ -16,12 +16,13 @@ const FAILED: Error = Error(5, "CUA_UNAVAILABLE");
 pub struct Driver(PathBuf);
 impl Driver {
     pub fn check() -> Result<Self> {
-        let path = env::var_os("CUA_DRIVER_BIN")
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || PathBuf::from("/Users/longxiaking/.local/bin/cua-driver"),
-                PathBuf::from,
-            );
+        let path = match env::var_os("CUA_DRIVER_BIN").filter(|s| !s.is_empty()) {
+            Some(value) => PathBuf::from(value),
+            None => env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/bin/cua-driver"))
+                .ok_or(Error(5, "CUA_NOT_EXECUTABLE"))?,
+        };
         if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
             return Err(Error(5, "CUA_NOT_EXECUTABLE"));
         }

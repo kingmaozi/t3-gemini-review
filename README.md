@@ -21,8 +21,8 @@ install -m 755 target/release/t3-gemini-review "$HOME/.t3/bin/"
 ```json
 {
   "mcpServers": {
-    "gemini-review": {
-      "command": "/Users/longxiaking/.t3/bin/gemini-review-mcp",
+    "t3-gemini-review": {
+      "command": "/Users/<your-username>/.t3/bin/gemini-review-mcp",
       "args": []
     }
   }
@@ -49,7 +49,7 @@ install -m 755 target/release/t3-gemini-review "$HOME/.t3/bin/"
 
 - `--base`、`--feature`、`--complex`、`--final`、`--release` 透传给门禁，并强制附加 `--no-gemini-app` 避免递归。用 `T3_GATE_BIN` 覆盖门禁脚本。
 - `--inline-diff FILE` 跳过门禁，默认作者为 gpt。`--brief` 自定义说明，`--timeout` 单位为秒。`run --dry-run` 打包并校验策略和驱动文件，不操作窗口。
-- `CUA_DRIVER_BIN` 默认使用 `/Users/longxiaking/.local/bin/cua-driver`。操作只用后台模式。若侧栏没有新对话按钮，仅尝试“文件 → 发起新对话”菜单。
+- `CUA_DRIVER_BIN` 默认使用 `~/.local/bin/cua-driver`。操作只用后台模式。若侧栏没有新对话按钮，仅尝试“文件 → 发起新对话”菜单。
 - `T3_GEMINI_REVIEW_LOCK_TIMEOUT_MS` / `T3_GEMINI_REVIEW_LOCK_STALE_MS` 默认 30000 / 60000。锁覆盖选窗至点击发送，等待交卷时已释放。旧任务在下一次派发后只看自身结果文件。过短的过期时间可能让尚在操作窗口的任务被回收。
 - `T3_GEMINI_REVIEW_POLL_MS` / `T3_GEMINI_REVIEW_SETTLE_MS` 默认 1500 / 15000。等待期连续看到复制按钮且无停止按钮，仍未收到结果时报告漏交卷。
 

@@ -303,7 +303,7 @@ mod tests {
                 "  本次微调既有测试文件(tests/a.rs(-2L)，共删 2 行)：审查首步必核查 test diff，严禁削弱或删除原有断言",
                 "跨文件改 ORM/SQL 或高基数表查询时，先用免费 Ember 30s 切出关联 Schema/索引定义与上下游调用链喂给审查员",
                 "Dots Fusion 优先省本地：能用云端 Dots 优先走 Dots",
-                "派 gemini-review 子代理执行 /Users/longxiaking/.t3/bin/t3-gemini-review run",
+                "派 gemini-review 子代理执行 ~/.t3/bin/t3-gemini-review run",
                 123
             ],
             "diff": "diff --git a/src/lib.rs b/src/lib.rs"
