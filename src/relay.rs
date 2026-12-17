@@ -1,4 +1,5 @@
 mod advice;
+mod apply;
 mod audit;
 use crate::{
     Error, Result,
@@ -10,9 +11,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::Write,
-    path::PathBuf,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -66,21 +66,27 @@ impl Options {
                 }
                 "--dry-run" if !item.contains('=') => opt.dry_run = true,
                 "--mode" if mode == "advise" => opt.advice.mode = value()?,
-                "--allow-path" if mode == "advise" => {
-                    let path = value()?;
-                    opt.advice
-                        .allowed
-                        .push(path.strip_suffix('/').unwrap_or(&path).to_owned());
+                "--retry-from" if mode == "advise" && opt.advice.retry_from.is_none() => {
+                    opt.advice.retry_from = Some(value()?)
                 }
+                "--diag-file" if mode == "advise" && opt.advice.diag_file.is_none() => {
+                    opt.advice.diag_file = Some(value()?.into())
+                }
+                "--allow-path" if mode == "advise" => opt.advice.allowed.push(value()?),
                 "--focus" if mode == "advise" => opt.advice.focus.push(value()?),
-                "--focus" if mode == "audit" => {
-                    let path = value()?;
-                    opt.audit
-                        .focus
-                        .push(path.strip_suffix('/').unwrap_or(&path).to_owned());
-                }
+                "--focus" if mode == "audit" => opt.audit.focus.push(value()?),
                 "--patch-out" if mode == "advise" => opt.advice.patch_out = Some(value()?.into()),
                 "--cwd" => opt.cwd = value()?.into(),
+                "--co-author" if mode == "review" => {
+                    let authors = value()?;
+                    if !authors
+                        .split(',')
+                        .all(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_lowercase()))
+                    {
+                        return Err(BAD_ARGS);
+                    }
+                    opt.flags.extend(["--co-author".to_owned(), authors]);
+                }
                 "--author" if mode == "review" => {
                     has_author = true;
                     opt.author = value()?.trim().to_ascii_lowercase()
@@ -121,9 +127,10 @@ impl Options {
     fn collect(&self, store: &Store) -> Result<(Value, String)> {
         if let Some(path) = &self.inline {
             let diff = fs::read_to_string(path)?;
-            let hash = digest(&diff)?;
+            let hash = &crate::hash::sha256(diff.as_bytes())[..16];
+            let root = resolve_repo_root(&self.cwd)?;
             return Ok((
-                json!({"repoRoot":self.cwd,"repo":self.cwd.file_name().and_then(|s|s.to_str()),"head":"INLINE",
+                json!({"repoRoot":root,"repo":root.file_name().and_then(|s|s.to_str()),"head":"INLINE",
                 "base":self.base,"lane":"INLINE","snapshotHash":hash}),
                 diff,
             ));
@@ -159,28 +166,11 @@ impl Options {
         {
             return Err(BAD_GATE);
         }
-        let root = if let Some(path) = info["repoRoot"].as_str() {
-            PathBuf::from(path)
-        } else {
-            let git = Command::new("git")
-                .args(["rev-parse", "--show-toplevel"])
-                .current_dir(&self.cwd)
-                .output()?;
-            if git.status.success() {
-                PathBuf::from(
-                    std::str::from_utf8(&git.stdout)
-                        .map_err(|_| BAD_GATE)?
-                        .trim(),
-                )
-            } else if env::var_os("T3_GATE_BIN").is_some() {
-                self.cwd.clone()
-            } else {
-                return Err(Error(2, "INVALID_REPO_ROOT"));
-            }
-        }
-        .canonicalize()?;
-        if !root.is_dir() || !self.cwd.starts_with(&root) {
-            return Err(Error(2, "INVALID_REPO_ROOT"));
+        let root = resolve_repo_root(&self.cwd)?;
+        if let Some(raw) = info["repoRoot"].as_str()
+            && Path::new(raw).canonicalize()? != root
+        {
+            return Err(BAD_GATE);
         }
         info["repoRoot"] = json!(root);
         Ok((info, fs::read_to_string(&tmp.0)?))
@@ -201,29 +191,48 @@ impl Options {
     }
 }
 
-fn digest(diff: &str) -> Result<String> {
-    let mut child = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or(BAD_GATE)?
-        .write_all(diff.as_bytes());
-    let out = child.wait_with_output()?;
-    written?;
-    let hash = std::str::from_utf8(&out.stdout)
-        .ok()
-        .and_then(|s| s.get(..16))
-        .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
-        .ok_or(BAD_GATE)?;
+pub(crate) fn git(cwd: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("LC_ALL", "C");
+    c
+}
+pub(crate) fn resolve_repo_root(cwd: &Path) -> Result<PathBuf> {
+    let bad = Error(2, "INVALID_REPO_ROOT");
+    let out = git(cwd).args(["rev-parse", "--show-toplevel"]).output()?;
     if !out.status.success() {
-        return Err(BAD_GATE);
+        if env::var_os("T3_GATE_BIN").is_some() && env::var_os("MOCK_MCP").is_some() {
+            return Ok(cwd.to_owned());
+        }
+        return Err(bad);
     }
-    Ok(hash.into())
+    let root = Path::new(
+        std::str::from_utf8(&out.stdout)
+            .map_err(|_| Error(2, "INVALID_REPO_ROOT"))?
+            .trim_end_matches('\n'),
+    )
+    .canonicalize()?;
+    if !root.is_dir() || !cwd.starts_with(&root) {
+        return Err(bad);
+    }
+    Ok(root)
+}
+fn normalize(cwd: &Path, root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let prefix = cwd.strip_prefix(root).map_err(|_| BAD_ARGS)?;
+    paths
+        .iter()
+        .map(|p| {
+            let p = p.strip_suffix('/').unwrap_or(p);
+            crate::sandbox::check_target(p)?;
+            let path = prefix.join(p);
+            let name = path.to_str().ok_or(BAD_ARGS)?;
+            crate::sandbox::check_target(name)?;
+            Ok(name.to_owned())
+        })
+        .collect()
 }
 fn report(task: &Value, result: &Value) -> String {
     fn text(v: &Value) -> &str {
@@ -304,6 +313,9 @@ fn report(task: &Value, result: &Value) -> String {
 }
 pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
     let command = args.next().ok_or(BAD_ARGS)?;
+    if command == "apply-verified" {
+        return apply::execute(args);
+    }
     if matches!(command.as_str(), "enable" | "disable" | "status") {
         if args.next().is_some() {
             return Err(Error(2, "UNEXPECTED_ARGUMENTS"));
@@ -346,15 +358,12 @@ pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
         return Ok((0, task));
     }
     let policy = Policy::load()?;
-    let driver = Driver::check()?;
     if opt.dry_run {
+        Driver::check()?;
         task["dryRun"] = json!(true);
         return Ok((0, task));
     }
-    let timeout = opt
-        .timeout
-        .unwrap_or(Duration::from_secs(policy.timeout_sec));
-    let mut result = cua::run(&driver, &store, &task, timeout)?;
+    let mut result = cua::run(&store, &task, &policy, opt.timeout)?;
     if let Some(path) = opt.out {
         store::atomic(&path, report(&task, &result).as_bytes())?
     }

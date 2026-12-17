@@ -96,10 +96,11 @@ fn protocols_and_tools() -> Test {
     assert_eq!(r[0]["protocolVersion"], "2025-06-18");
     assert_eq!(r[1], json!({}));
     let tools = r[2]["tools"].as_array().ok_or("tools")?;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for tool in tools {
-        let readonly =
-            tool["name"] != "review_submit_result" && tool["name"] != "advise_submit_result";
+        let readonly = tool["name"] != "review_submit_result"
+            && tool["name"] != "advise_submit_result"
+            && tool["name"] != "advise_stage_edits";
         assert_eq!(
             tool["annotations"],
             json!({"readOnlyHint":readonly,"destructiveHint":false,"idempotentHint":true})
@@ -354,9 +355,9 @@ fn advice_brief_sandbox_and_submissions() -> Test {
         let id = &task["taskId"];
         let mut args = advice(mode);
         if mode == "patch" {
-            args["patch"] = json!(
-                "diff --git a/src/lib.rs b/src/lib.rs\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+new\n--- a/README.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
-            );
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"advise_stage_edits","arguments":{"task_id":id,"edits":[{"op":"create","path":"src/lib.rs","content":"new\n"}]}}});
+            assert_eq!(content(&exchange(&f, vec![req])?[0])?["ok"], true);
+            args["patch"] = json!("@staged");
         }
         let r = exchange(
             &f,
@@ -393,7 +394,16 @@ fn advice_brief_sandbox_and_submissions() -> Test {
         assert!(saved["submittedAt"].is_string());
         assert_eq!(saved["kind"], "advise");
         assert_eq!(saved["task_id"], *id);
-        assert_eq!(saved["patch"], args["patch"]);
+        if mode == "patch" {
+            assert!(
+                saved["patch"]
+                    .as_str()
+                    .ok_or("patch")?
+                    .contains("--- /dev/null\n+++ b/src/lib.rs")
+            );
+        } else {
+            assert_eq!(saved["patch"], args["patch"]);
+        }
     }
     Ok(())
 }
@@ -528,7 +538,7 @@ fn legacy_review_and_empty_advice_allowlist() -> Test {
     assert_eq!(content(&r[0])?["kind"], "review");
     assert_eq!(content(&r[1])?["verdict"], "PASS");
     assert_eq!(r[2]["isError"], true);
-    assert_eq!(content(&r[3])?["mode"], "patch");
+    assert_eq!(r[3]["isError"], true);
     Ok(())
 }
 
@@ -657,4 +667,301 @@ fn advice_rejects_ambiguous_git_and_extended_headers() -> Test {
         ],
         true,
     )
+}
+
+#[test]
+fn frozen_pages_preserve_deletion_and_hunks() -> Test {
+    let f = Fixture::new()?;
+    let mut diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n".to_owned();
+    for i in 1..=5 {
+        diff += &format!("@@ -{i} +{i} @@\n-old\n+{}\n", "文".repeat(10000));
+    }
+    let deleted = "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-last\n";
+    diff += deleted;
+    fs::write(f.dir.join("change.diff"), &diff)?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    let get = |a| content(&exchange(&f, vec![call("get_brief", &task["taskId"], a)])?[0]);
+    let mut page = get(json!({}))?;
+    assert_eq!(page["filesIndex"][1]["status"], "deleted");
+    assert_eq!(page["filesIndex"][0]["hunks"], 5);
+    assert_eq!(page["filesIndex"][1]["removedLines"], 1);
+    let mut all = String::new();
+    for _ in 0..8 {
+        let d = page["diff"].as_str().ok_or("diff")?;
+        assert!(d.ends_with('\n') && d.len() <= 65536);
+        all += d;
+        if page["hasMore"] == false {
+            break;
+        }
+        page = get(json!({"diff_cursor":page["nextCursor"]}))?;
+    }
+    assert_eq!(all, diff);
+    assert_eq!(
+        get(json!({"diff_cursor":0,"diff_file":"gone","diff_limit_bytes":128}))?["diff"],
+        deleted
+    );
+    Ok(())
+}
+#[test]
+fn timeout_rejects_late_submit() -> Test {
+    let f = Fixture::new()?;
+    output(
+        f.cli("run")
+            .env("MOCK_MODE", "busy")
+            .args(["--timeout", "0.25"])
+            .output()?,
+        4,
+    )?;
+    let t: Value = serde_json::from_slice(&fs::read(
+        fs::read_dir(f.queue.join("tasks"))?
+            .next()
+            .ok_or("task")??
+            .path(),
+    )?)?;
+    let id = t["taskId"].as_str().ok_or("id")?;
+    let path = f.queue.join(format!("telemetry/{id}.json"));
+    let bytes = fs::read(&path)?;
+    let tel: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(tel["exitCode"], 4);
+    assert_eq!(tel["rawError"], "REVIEW_TIMEOUT");
+    assert!(matches!(
+        tel["errorCode"].as_str(),
+        Some("RUN_TIMEOUT" | "DISPATCH_TIMEOUT")
+    ));
+    for field in ["queueWaitMs", "dispatchMs", "modelRunMs", "slotIndex"] {
+        assert!(tel[field].is_number());
+    }
+    let reply = exchange(
+        &f,
+        vec![call(
+            "submit_result",
+            &t["taskId"],
+            json!({"verdict":"PASS","summary":"late","blocks":[],"notes":[]}),
+        )],
+    )?;
+    assert_eq!(reply[0]["isError"], true);
+    assert!(!f.queue.join(format!("results/{id}.json")).exists());
+    assert_eq!(bytes, fs::read(path)?);
+    Ok(())
+}
+
+#[test]
+fn regression_repeated_diff_file_pages() -> Test {
+    let f = Fixture::new()?;
+    let first = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+文\n";
+    let other = "diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-b\n+c\n";
+    let second = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-文\n+d\n";
+    let last = "@@ -10 +10 @@\n-e\n+f\n";
+    fs::write(
+        f.dir.join("change.diff"),
+        format!("{first}{other}{second}{last}"),
+    )?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    let get = |a| content(&exchange(&f, vec![call("get_brief", &task["taskId"], a)])?[0]);
+    let all = get(json!({"diff_file":"x"}))?;
+    assert_eq!(all["diff"], format!("{first}{second}{last}"));
+    assert_eq!(all["filesIndex"][0]["hunks"], 1);
+    assert_eq!(all["filesIndex"][2]["hunks"], 2);
+    let mut cursor = 0;
+    for chunk in [first, second, last] {
+        let page = get(json!({"diff_file":"x","diff_cursor":cursor,"diff_limit_bytes":1}))?;
+        assert_eq!(page["filesIndex"], all["filesIndex"]);
+        assert_eq!(page["diff"], chunk);
+        cursor += chunk.len();
+        assert_eq!(page["nextCursor"], json!((chunk != last).then_some(cursor)));
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_flat_schema_and_precise_argument_errors() -> Test {
+    let f = Fixture::new()?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    let req = |edit: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"advise_stage_edits","arguments":{"task_id":task["taskId"],"edits":[edit]}}});
+    let r = exchange(
+        &f,
+        vec![
+            json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}),
+            req(json!({"op":"replace"})),
+            req(json!({"op":"create","path":"x","content":42})),
+            req(json!({"op":"delete","path":"x"})),
+            req(json!({"op":"create","path":"x","extra":true})),
+        ],
+    )?;
+    let tools = r[0]["tools"].as_array().ok_or("tools")?;
+    assert_eq!(tools.len(), 7);
+    let schema = &tools
+        .iter()
+        .find(|v| v["name"] == "advise_stage_edits")
+        .ok_or("stage")?["inputSchema"]["properties"]["edits"]["items"];
+    assert_eq!(schema["type"], "object");
+    assert!(schema.get("oneOf").is_none());
+    assert_eq!(schema["required"], json!(["op", "path"]));
+    assert_eq!(schema["additionalProperties"], false);
+    for key in ["op", "path", "old_text", "new_text", "content"] {
+        assert!(schema["properties"][key]["description"].is_string());
+    }
+    for (reply, key) in r[1..].iter().zip(["path", "content", "op", "extra"]) {
+        assert_eq!(reply["isError"], true);
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(&format!("edits[0].{key}"))),
+            "{reply}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_batch_limits_outline_context_and_sandbox() -> Test {
+    let f = Fixture::new()?;
+    fs::write(
+        f.repo.join("a.rs"),
+        "// start\npub(crate) async fn hello() {}\nstruct World;\n",
+    )?;
+    fs::write(f.repo.join("b.ts"), "export const name = 1;\n".repeat(40))?;
+    fs::write(
+        f.repo.join("big"),
+        format!("{}\n", "测\"\\".repeat(65)).repeat(510),
+    )?;
+    fs::write(f.repo.join("lines"), "row\n".repeat(401))?;
+    symlink(f.dir.join("policy.json"), f.repo.join("link"))?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    let id = &task["taskId"];
+    let batch = |v: Value| call("read_file", id, json!({"requests":v}));
+    let mut reqs = vec![
+        batch(
+            json!([{"rel_path":"a.rs","start_line":2,"end_line":2},{"rel_path":"lines"},{"rel_path":"big"},{"rel_path":"big"}]),
+        ),
+        call("list_files", id, json!({"include_outline":true})),
+        call(
+            "search_code",
+            id,
+            json!({"pattern":"hello","context_lines":1}),
+        ),
+        call("search_code", id, json!({"pattern":"测","context_lines":5})),
+        batch(json!(vec![json!({"rel_path":"a.rs"}); 12])),
+        batch(json!(vec![json!({"rel_path":"a.rs"}); 13])),
+        batch(json!([])),
+        call("read_file", id, json!({})),
+        call(
+            "read_file",
+            id,
+            json!({"rel_path":"a.rs","requests":[{"rel_path":"big"}]}),
+        ),
+        call("search_code", id, json!({"pattern":"x","context_lines":6})),
+    ];
+    for name in ["../policy.json", "link", ".env"] {
+        reqs.push(batch(json!([{"rel_path":"a.rs"},{"rel_path":name}])));
+    }
+    let r = exchange(&f, reqs)?;
+    let data = content(&r[0])?;
+    assert!((90000..=96 * 1024).contains(&data.to_string().len()));
+    let items = &data["items"];
+    assert_eq!(items[0]["content"], "L2: pub(crate) async fn hello() {}\n");
+    assert_eq!(items[0]["truncated"], false);
+    assert_eq!(items[1]["nextLine"], 401);
+    assert_eq!(items[1]["totalLines"], 401);
+    for i in [2, 3] {
+        assert_eq!(items[i]["truncated"], true);
+        assert_eq!(items[i]["totalLines"], 510);
+        assert_eq!(
+            items[i]["nextLine"].as_u64(),
+            items[i]["endLine"].as_u64().map(|n| n + 1)
+        );
+    }
+    let out = content(&r[1])?;
+    assert_eq!(out["outlines"]["a.rs"][0]["line"], 2);
+    assert_eq!(
+        out["outlines"]["b.ts"].as_array().ok_or("outline")?.len(),
+        25
+    );
+    assert!(out.to_string().len() <= 48 * 1024);
+    let hit = &content(&r[2])?["matches"][0];
+    assert_eq!(hit["before"], json!(["// start"]));
+    assert_eq!(hit["after"], json!(["struct World;"]));
+    let hits = content(&r[3])?;
+    assert_eq!(hits["truncated"], true);
+    assert!(hits.to_string().len() <= 32 * 1024);
+    assert_eq!(
+        content(&r[4])?["items"].as_array().ok_or("items")?.len(),
+        12
+    );
+    for reply in &r[5..] {
+        assert_eq!(reply["isError"], true, "{reply}");
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_outline_languages_and_total_budget() -> Test {
+    let f = Fixture::new()?;
+    for (path, signature) in [
+        ("a.rs", "impl<T> Container<T> {"),
+        ("b.ts", "export interface Box {"),
+        ("c.tsx", "export type State = {};"),
+        ("d.js", "export default class Example {}"),
+        ("e.jsx", "export function Example() {}"),
+        ("f.mjs", "export const value = 5;"),
+        ("g.cjs", "function run() {}"),
+        ("h.py", "    async def run(self):"),
+        ("i.go", "func (s Server) Run() {"),
+    ] {
+        fs::write(f.repo.join(path), format!("\n{signature}\n"))?;
+    }
+    for i in 0..20 {
+        fs::write(
+            f.repo.join(format!("z{i}.rs")),
+            format!("pub fn {}() {{}}\n", "x".repeat(201)).repeat(30),
+        )?;
+    }
+    let task = output(f.cli("pack").output()?, 0)?;
+    let replies = exchange(
+        &f,
+        vec![call(
+            "list_files",
+            &task["taskId"],
+            json!({"include_outline":true}),
+        )],
+    )?;
+    let data = content(&replies[0])?;
+    assert!((46000..=48 * 1024).contains(&data.to_string().len()));
+    assert_eq!(data["truncated"], true);
+    for path in [
+        "a.rs", "b.ts", "c.tsx", "d.js", "e.jsx", "f.mjs", "g.cjs", "h.py", "i.go",
+    ] {
+        assert_eq!(data["outlines"][path][0]["line"], 2, "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_oversized_line_makes_progress() -> Test {
+    let f = Fixture::new()?;
+    fs::write(
+        f.repo.join("huge"),
+        format!("{}\nnext\n", "界".repeat(50000)),
+    )?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    let read = |n: u64| {
+        call(
+            "read_file",
+            &task["taskId"],
+            json!({"requests":[{"rel_path":"huge","start_line":n}]}),
+        )
+    };
+    let r = exchange(&f, vec![read(1), read(2)])?;
+    let item = &content(&r[0])?["items"][0];
+    assert_eq!(item["totalLines"], 2);
+    assert_eq!(item["truncated"], true);
+    assert_eq!(item["partialLine"], 1);
+    assert_eq!(item["nextLine"], 2);
+    assert!(
+        item["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("L1: 界") && s.ends_with('界'))
+    );
+    assert_eq!(content(&r[1])?["items"][0]["content"], "L2: next\n");
+    Ok(())
 }

@@ -1,14 +1,11 @@
 use super::{BAD_ARGS, Options, report};
 use crate::{
-    Result,
-    cua::{self, Driver},
+    Result, cua,
     policy::Policy,
-    sandbox::check_target,
     secret_scan,
     store::{self, Store},
 };
 use serde_json::{Value, json};
-use std::{process::Command, time::Duration};
 
 #[derive(Default)]
 pub(super) struct Audit {
@@ -23,32 +20,24 @@ impl Audit {
             .filter(|s| !s.trim().is_empty())
             .ok_or(BAD_ARGS)?;
         secret_scan::scan_brief(brief)?;
-        for path in &self.focus {
-            check_target(path)?;
-        }
-        let head = Command::new("git")
+        let root = super::resolve_repo_root(&opt.cwd)?;
+        let focus = super::normalize(&opt.cwd, &root, &self.focus)?;
+        let head = super::git(&root)
             .args(["rev-parse", "--verify", "HEAD"])
-            .current_dir(&opt.cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .output()?;
         let head = head
             .status
             .success()
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
-        let mut task = json!({"taskId":id,"kind":"audit","repoRoot":opt.cwd,
-            "repo":opt.cwd.file_name().and_then(|s|s.to_str()),"head":head,"brief":brief,
-            "focusFiles":self.focus});
+        let mut task = json!({"taskId":id,"kind":"audit","repoRoot":root,
+            "repo":root.file_name().and_then(|s|s.to_str()),"head":head,"brief":brief,
+            "focusFiles":focus});
         store::atomic(&store.path(id, false)?, &serde_json::to_vec_pretty(&task)?)?;
         if opt.dry_run {
             task["dryRun"] = json!(true);
             return Ok((0, task));
         }
-        let timeout = match opt.timeout {
-            Some(t) => t,
-            None => Duration::from_secs(Policy::advice_timeout()?),
-        };
-        let result = cua::run(&Driver::check()?, store, &task, timeout)?;
+        let result = cua::run(store, &task, &Policy::for_advice()?, opt.timeout)?;
         if let Some(out) = &opt.out {
             store::atomic(out, report(&task, &result).as_bytes())?;
         }

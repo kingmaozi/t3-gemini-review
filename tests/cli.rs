@@ -67,7 +67,7 @@ fn gate_contract_and_fail_closed() -> Test {
         f.dir.join("gate.mjs"),
         r#"import fs from 'node:fs';
 const args=process.argv.slice(2);
-for(const x of ['--no-gemini-app','--feature','--complex','--release','--final','--base','main','--diff-out']) if(!args.includes(x)) process.exit(2);
+for(const x of ['--no-gemini-app','--co-author','neon,ember','--feature','--complex','--release','--final','--base','main','--diff-out']) if(!args.includes(x)) process.exit(2);
 fs.writeFileSync(args[args.indexOf('--diff-out')+1],'+change\n');
 console.log(JSON.stringify({repo:'repo',repoRoot:process.cwd(),head:'abc',snapshotHash:'123456',lane:'YELLOW',files:[process.env.PATH_SAMPLE||'lib.rs'],reviewPromptHints:['hint'],reReviewNote:'again'}));"#,
     )?;
@@ -77,6 +77,8 @@ console.log(JSON.stringify({repo:'repo',repoRoot:process.cwd(),head:'abc',snapsh
             "pack",
             "--author",
             "GPT",
+            "--co-author",
+            "neon,ember",
             "--feature",
             "--complex",
             "--final",
@@ -155,11 +157,11 @@ fn failure_modes_and_release() -> Test {
         ("refused", 5, "CUA_UNAVAILABLE"),
         ("missing", 3, "RESULT_NOT_SUBMITTED"),
         ("permission", 3, "NEEDS_INTERACTION"),
-        ("slow", 4, "REVIEW_TIMEOUT"),
-        ("busy", 4, "REVIEW_TIMEOUT"),
+        ("slow", 4, "RUN_TIMEOUT"),
+        ("busy", 4, "RUN_TIMEOUT"),
         ("mismatch", 2, "RESULT_TASK_MISMATCH"),
     ] {
-        let timeout = if code == 4 { "0.1" } else { "2" };
+        let timeout = if code == 4 { "0.8" } else { "2" };
         let r = output(
             f.cli("run")
                 .env("MOCK_MODE", mode)
@@ -188,7 +190,7 @@ fn stale_dead_and_live_locks() -> Test {
             .output()?,
         4,
     )?;
-    assert_eq!(err["error"], "DISPATCH_LOCK_TIMEOUT");
+    assert_eq!(err["error"], "DISPATCH_TIMEOUT");
     assert!(path.exists());
     let reaper = fs::File::open(&path)?;
     reaper.lock()?;
@@ -199,7 +201,7 @@ fn stale_dead_and_live_locks() -> Test {
             .output()?,
         4,
     )?;
-    assert_eq!(locked["error"], "DISPATCH_LOCK_TIMEOUT");
+    assert_eq!(locked["error"], "DISPATCH_TIMEOUT");
     drop(reaper);
     for lock in [
         json!({"pid":live,"createdAtMs":1}),
@@ -328,6 +330,8 @@ fn advice_background_plan_patch_and_artifacts() -> Test {
             .args(["--brief", "private goal", "--allow-path", "src", "--out"])
             .arg(&report);
         if mode == "patch" {
+            fs::create_dir(f.repo.join("src"))?;
+            fs::write(f.repo.join("src/lib.rs"), "old\n")?;
             c.args(["--mode", "patch", "--patch-out"]).arg(&diff);
         } else {
             fs::remove_file(f.dir.join("policy.json"))?;
@@ -353,7 +357,9 @@ fn advice_background_plan_patch_and_artifacts() -> Test {
         }
         if mode == "patch" {
             let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
-            assert_eq!(fs::read_to_string(&diff)?, patch);
+            assert!(fs::read_to_string(&diff)?.ends_with(patch));
+            assert_eq!(result["patchReceipt"]["replayVerified"], true);
+            assert_eq!(result["patch"], fs::read_to_string(&diff)?);
             assert!(md.contains(patch));
             assert_eq!(fs::metadata(&diff)?.permissions().mode() & 0o777, 0o600);
         } else {
@@ -372,13 +378,13 @@ fn advice_rechecks_export_and_permission_buttons() -> Test {
     let f = Fixture::new()?;
     let diff = f.dir.join("proposal.diff");
     for (mode, code, error) in [
-        ("forged", 2, "Patch outside allowedPaths"),
+        ("forged", 2, "INVALID_PATCH_RECEIPT"),
         ("bare", 3, "NEEDS_INTERACTION"),
         ("missing", 3, "RESULT_NOT_SUBMITTED"),
-        ("busy", 4, "REVIEW_TIMEOUT"),
+        ("busy", 4, "RUN_TIMEOUT"),
         ("other", 5, "MODEL_NOT_NEON"),
     ] {
-        let timeout = if code == 4 { "0.25" } else { "2" };
+        let timeout = if code == 4 { "0.8" } else { "2" };
         let result = output(
             f.cli("advise")
                 .env("MOCK_MODE", mode)
@@ -507,5 +513,171 @@ fn audit_background_report() -> Test {
     assert!(calls.contains("review_submit_result"), "{calls}");
     assert!(!calls.contains("advise_submit_result"), "{calls}");
     assert!(!f.queue.join("dispatch.lock").exists());
+    Ok(())
+}
+
+#[test]
+fn subdirectory_and_git_env() -> Test {
+    let f = Fixture::new()?;
+    assert!(f.command("git").args(["init", "-q"]).status()?.success());
+    fs::create_dir(f.repo.join("src"))?;
+    for cmd in ["advise", "audit"] {
+        let mut c = f.cli(cmd);
+        if cmd == "advise" {
+            c.args(["--mode", "patch", "--allow-path", "lib.rs"]);
+        }
+        let task = output(
+            c.args([
+                "--cwd",
+                "src",
+                "--brief",
+                "check",
+                "--focus",
+                "lib.rs",
+                "--dry-run",
+            ])
+            .env("GIT_DIR", "bogus")
+            .env("GIT_WORK_TREE", "bogus")
+            .output()?,
+            0,
+        )?;
+        assert_eq!(task["repoRoot"], json!(f.repo.canonicalize()?));
+        assert_eq!(task["focusFiles"], json!(["src/lib.rs"]));
+        if cmd == "advise" {
+            assert_eq!(task["allowedPaths"], task["focusFiles"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_hash_without_sealed_manifest_is_rejected() -> Test {
+    let f = Fixture::new()?;
+    let child = f
+        .cli("advise")
+        .env("MOCK_MODE", "busy")
+        .args([
+            "--brief",
+            "test",
+            "--mode",
+            "patch",
+            "--allow-path",
+            "src",
+            "--timeout",
+            "5",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    let id = loop {
+        let log = fs::read_to_string(f.queue.join("sequence")).unwrap_or_default();
+        if let Some(id) = log.lines().find_map(|s| s.strip_prefix("end ")) {
+            break id.to_owned();
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(10));
+    };
+    let patch = "--- a/other\n+++ b/other\n@@ -1 +1 @@\n-old\n+new\n";
+    let forged = json!({"kind":"advise","task_id":id,"mode":"patch","plan":[{"file":"other","action":"modify","rationale":"test"}],"summary":"done","invariants":[],"test_cases":[],"patch":patch,
+        "patchReceipt":{"taskId":id,"patchSha256":t3_gemini_review::hash::sha256(patch.as_bytes()),"generatedBy":"staging_git_diff_v2","replayVerified":true,"baseFiles":{},"targetFiles":{}}});
+    let path = f.queue.join(format!("results/{id}.json"));
+    t3_gemini_review::store::atomic(&path, &serde_json::to_vec(&forged)?).map_err(|e| e.1)?;
+    assert_eq!(
+        output(child.wait_with_output()?, 2)?["error"],
+        "INVALID_PATCH_RECEIPT"
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_advise_focus_directory() -> Test {
+    let f = Fixture::new()?;
+    fs::create_dir(f.repo.join("src"))?;
+    let task = output(
+        f.cli("advise")
+            .args([
+                "--mode",
+                "patch",
+                "--brief",
+                "test",
+                "--allow-path",
+                "src/",
+                "--focus",
+                "src/",
+                "--dry-run",
+            ])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(task["focusFiles"], json!(["src"]));
+    assert_eq!(task["allowedPaths"], task["focusFiles"]);
+    Ok(())
+}
+
+#[test]
+fn v2_retry_context_and_rejections() -> Test {
+    let f = Fixture::new()?;
+    fs::create_dir(f.repo.join("src"))?;
+    fs::write(f.repo.join("src/lib.rs"), "old\n")?;
+    let patch = || {
+        let mut cmd = f.cli("advise");
+        cmd.args([
+            "--brief",
+            "fix",
+            "--mode",
+            "patch",
+            "--allow-path",
+            "src/lib.rs",
+        ]);
+        cmd
+    };
+    let first = output(patch().env("MOCK_MODE", "patch").output()?, 0)?;
+    let prev = first["task_id"].as_str().ok_or("id")?;
+    let diag = f.dir.join("diagnostics");
+    fs::write(&diag, "assertion failed")?;
+    let retry = |id: &str| {
+        let mut cmd = patch();
+        cmd.args(["--dry-run", "--retry-from", id, "--diag-file"])
+            .arg(&diag);
+        cmd
+    };
+    let task = output(retry(prev).output()?, 0)?;
+    assert_eq!(task["retryFrom"], prev);
+    assert_eq!(task["retryContext"]["patch"], first["patch"]);
+    assert_eq!(task["retryContext"]["summary"], first["summary"]);
+    assert_eq!(task["retryContext"]["diagnostics"], "assertion failed");
+    assert_eq!(
+        output(retry(task["taskId"].as_str().ok_or("retry")?).output()?, 2)?["error"],
+        "MAX_RETRY_DEPTH_EXCEEDED"
+    );
+    output(retry("../invalid").output()?, 2)?;
+    output(retry("missing123").output()?, 2)?;
+    output(
+        retry(prev)
+            .args(["--cwd", f.dir.to_str().ok_or("dir")?])
+            .output()?,
+        2,
+    )?;
+    for mode in ["audit", "run", "advise"] {
+        output(
+            f.cli(mode)
+                .args(["--dry-run", "--brief", "fix", "--retry-from", prev])
+                .output()?,
+            2,
+        )?;
+        output(
+            f.cli(mode)
+                .args(["--dry-run", "--brief", "fix", "--diag-file"])
+                .arg(&diag)
+                .output()?,
+            2,
+        )?;
+    }
+    fs::write(&diag, "x".repeat(16385))?;
+    output(retry(prev).output()?, 2)?;
+    fs::write(&diag, format!("sk-{}", "x".repeat(25)))?;
+    output(retry(prev).output()?, 11)?;
+    assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), 2);
     Ok(())
 }

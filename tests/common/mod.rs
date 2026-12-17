@@ -41,6 +41,7 @@ impl Fixture {
         let mut c = Command::new(binary);
         c.current_dir(&self.repo)
             .env("HOME", &self.dir)
+            .env("GIT_CEILING_DIRECTORIES", &self.dir)
             .env("T3_GEMINI_REVIEW_HOME", &self.queue)
             .env("T3_GEMINI_REVIEW_POLICY_PATH", self.dir.join("policy.json"))
             .env("T3_GATE_BIN", self.dir.join("gate.mjs"))

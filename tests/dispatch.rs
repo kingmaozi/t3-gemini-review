@@ -127,65 +127,99 @@ fn resend_once_or_clean_failed_prompt() -> Test {
 }
 
 #[test]
-fn default_five_slots_queue_until_result() -> Test {
+fn default_eight_slots_queue_until_result() -> Test {
     let f = Fixture::new()?;
     let slots = f.queue.join("slots");
     fs::create_dir_all(&slots)?;
-    let live = json!({"pid":std::process::id()}).to_string();
-    for i in 0..4 {
-        fs::write(slots.join(format!("slot-{i}.lock")), &live)?;
+    let mut active = Vec::new();
+    for _ in 0..8 {
+        active.push(
+            f.cli("run")
+                .env("MOCK_MODE", "busy")
+                .env("T3_GEMINI_REVIEW_LOCK_TIMEOUT_MS", "12000")
+                .args(["--timeout", "15"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
     }
-    let mut first = f
-        .cli("run")
-        .env("MOCK_MODE", "busy")
-        .args(["--timeout", "6"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let id = loop {
+    let start = Instant::now();
+    let ids = loop {
         let log = fs::read_to_string(f.queue.join("sequence")).unwrap_or_default();
-        if !f.queue.join("dispatch.lock").exists()
-            && let Some(id) = log.lines().find_map(|s| s.strip_prefix("end "))
-        {
-            break id.to_owned();
+        let ids: Vec<_> = log
+            .lines()
+            .filter_map(|s| s.strip_prefix("end ").map(str::to_owned))
+            .collect();
+        if ids.len() == 8 && !f.queue.join("dispatch.lock").exists() {
+            break ids;
         }
         assert!(
-            first.try_wait()?.is_none(),
-            "first task exited before dispatch: {log}"
+            start.elapsed() < Duration::from_secs(11),
+            "failed dispatch: {log}"
         );
         thread::sleep(Duration::from_millis(10));
     };
-    assert!(slots.join("slot-4.lock").exists());
+    for index in 0..8 {
+        assert!(slots.join(format!("slot-{index}.lock")).exists());
+    }
     let blocked = output(f.cli("run").args(["--timeout", "0.2"]).output()?, 4)?;
-    assert_eq!(blocked["error"], "REVIEW_TIMEOUT");
+    assert_eq!(blocked["error"], "QUEUE_TIMEOUT");
     assert_eq!(
         fs::read_to_string(f.queue.join("sequence"))?
             .lines()
             .count(),
-        2
+        16
     );
+    let tel: serde_json::Value = serde_json::from_slice(&fs::read(
+        fs::read_dir(f.queue.join("telemetry"))?
+            .next()
+            .ok_or("queued timeout")??
+            .path(),
+    )?)?;
+    assert_eq!(tel["errorCode"], "QUEUE_TIMEOUT");
+    assert!(tel["slotIndex"].is_null());
+    let tasks_dir = f.queue.join("tasks");
+    let prior_tasks = fs::read_dir(&tasks_dir)?.count();
     let mut queued = f
         .cli("run")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    thread::sleep(Duration::from_millis(150));
+    let wait_queued = Instant::now();
+    while fs::read_dir(&tasks_dir)?.count() <= prior_tasks {
+        assert!(
+            wait_queued.elapsed() < Duration::from_secs(5),
+            "queued task did not write tasks/<id>.json in time"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(120));
     assert!(queued.try_wait()?.is_none());
     assert_eq!(
         fs::read_to_string(f.queue.join("sequence"))?
             .lines()
             .count(),
-        2
+        16
     );
-    let tmp = f.queue.join("test.tmp");
-    fs::write(
-        &tmp,
-        json!({"task_id":id,"verdict":"PASS","summary":"first","blocks":[],"notes":[]}).to_string(),
-    )?;
-    fs::rename(tmp, f.queue.join(format!("results/{id}.json")))?;
-    output(first.wait_with_output()?, 0)?;
-    output(queued.wait_with_output()?, 0)?;
-    assert_eq!(fs::read_dir(slots)?.count(), 4);
+    for id in ids {
+        let tmp = f.queue.join("test.tmp");
+        fs::write(
+            &tmp,
+            json!({"task_id":id,"verdict":"PASS","summary":"first","blocks":[],"notes":[]})
+                .to_string(),
+        )?;
+        fs::rename(tmp, f.queue.join(format!("results/{id}.json")))?;
+    }
+    for child in active {
+        output(child.wait_with_output()?, 0)?;
+    }
+    let result = output(queued.wait_with_output()?, 0)?;
+    let id = result["task_id"].as_str().ok_or("task")?;
+    let tel: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["errorCode"], "OK");
+    assert!(tel["queueWaitMs"].as_u64().is_some_and(|ms| ms >= 50));
+    assert_eq!(fs::read_dir(slots)?.count(), 0);
     Ok(())
 }
 
@@ -208,8 +242,26 @@ fn slot_config_dead_stale_and_symlink() -> Test {
     fs::write(&path, json!({"pid":live}).to_string())?;
     assert_eq!(
         output(run("1").args(["--timeout", "0.15"]).output()?, 4)?["error"],
-        "REVIEW_TIMEOUT"
+        "QUEUE_TIMEOUT"
     );
+    let path_policy = f.dir.join("policy.json");
+    let mut p: serde_json::Value = serde_json::from_slice(&fs::read(&path_policy)?)?;
+    for n in [0, 17, 1] {
+        p["maxConcurrent"] = json!(n);
+        fs::write(&path_policy, p.to_string())?;
+        let reply = output(
+            f.cli("run").args(["--timeout", "0.15"]).output()?,
+            if n == 1 { 4 } else { 2 },
+        )?;
+        assert_eq!(
+            reply["error"],
+            if n == 1 {
+                "QUEUE_TIMEOUT"
+            } else {
+                "INVALID_POLICY"
+            }
+        );
+    }
     output(run("16").output()?, 0)?;
     assert!(path.exists());
     for owner in [
@@ -225,5 +277,167 @@ fn slot_config_dead_stale_and_symlink() -> Test {
     symlink(&target, &path)?;
     output(run("1").output()?, 5)?;
     assert_eq!(fs::read_to_string(&target)?, "unchanged");
+    Ok(())
+}
+
+fn budgets(f: &Fixture, settings: serde_json::Value) -> Test {
+    let path = f.dir.join("policy.json");
+    let mut p: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for (key, value) in settings.as_object().ok_or("settings")? {
+        p[key] = value.clone();
+    }
+    fs::write(path, p.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn v2_policy_range_checks() -> Test {
+    for bad in [
+        json!({"queueTimeoutSec":0}),
+        json!({"dispatchTimeoutSec":0}),
+        json!({"activityExtendSec":0}),
+        json!({"activityMaxSec":2}),
+        json!({"totalHardCapSec":0}),
+    ] {
+        let f = Fixture::new()?;
+        budgets(&f, bad)?;
+        assert_eq!(
+            output(f.cli("run").arg("--dry-run").output()?, 2)?["error"],
+            "INVALID_POLICY"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_phase_deadlines_and_telemetry() -> Test {
+    for code in ["QUEUE_TIMEOUT", "DISPATCH_TIMEOUT", "RUN_TIMEOUT"] {
+        let f = Fixture::new()?;
+        budgets(
+            &f,
+            json!({"maxConcurrent":1,"queueTimeoutSec":1,"dispatchTimeoutSec":1,"timeoutSec":1}),
+        )?;
+        fs::create_dir_all(f.queue.join("slots"))?;
+        if code != "RUN_TIMEOUT" {
+            let lock = if code == "QUEUE_TIMEOUT" {
+                "slots/slot-0.lock"
+            } else {
+                "dispatch.lock"
+            };
+            fs::write(
+                f.queue.join(lock),
+                json!({"pid":std::process::id()}).to_string(),
+            )?;
+        }
+        let start = Instant::now();
+        let reply = output(
+            f.cli("run")
+                .env("MOCK_MODE", "busy")
+                .args(["--timeout", "3"])
+                .output()?,
+            4,
+        )?;
+        assert_eq!(reply["error"], code);
+        let tel: serde_json::Value = serde_json::from_slice(&fs::read(
+            fs::read_dir(f.queue.join("telemetry"))?
+                .next()
+                .ok_or("telemetry")??
+                .path(),
+        )?)?;
+        assert_eq!(tel["errorCode"], code);
+        let phase_key = match code {
+            "QUEUE_TIMEOUT" => "queueWaitMs",
+            "DISPATCH_TIMEOUT" => "dispatchMs",
+            _ => "modelRunMs",
+        };
+        assert!(
+            tel[phase_key]
+                .as_u64()
+                .is_some_and(|ms| (950..2500).contains(&ms)),
+            "{code} {phase_key} out of 1s phase budget: {tel} (wall {:?})",
+            start.elapsed()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_activity_renews_only_up_to_caps() -> Test {
+    for (cap, cli, limit) in [(5, None, 2.0), (1, None, 1.0), (5, Some("1.25"), 1.25)] {
+        let f = Fixture::new()?;
+        budgets(
+            &f,
+            json!({"timeoutSec":1,"activityExtendSec":3,"activityMaxSec":2,"totalHardCapSec":cap}),
+        )?;
+        let mut cmd = f.cli("run");
+        if let Some(t) = cli {
+            cmd.args(["--timeout", t]);
+        }
+        let start = Instant::now();
+        let child = cmd
+            .env("MOCK_MODE", "busy")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let id = loop {
+            if let Ok(id) = fs::read_to_string(f.queue.join("current"))
+                && !f.queue.join("dispatch.lock").exists()
+            {
+                break id;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        fs::write(
+            f.queue.join(format!("telemetry/{id}.mcp.json")),
+            json!({"lastActivityAtMs":now}).to_string(),
+        )?;
+        let reply = output(child.wait_with_output()?, 4)?;
+        let tel: serde_json::Value =
+            serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+        let ms = |key: &str| tel[key].as_u64().ok_or("timing");
+        // The model cap starts after AX confirmation. Total caps include
+        // queue and dispatch, but never process startup or task packing.
+        let elapsed = if cli.is_none() && cap == 5 {
+            ms("modelRunMs")?
+        } else {
+            ms("queueWaitMs")? + ms("dispatchMs")? + ms("modelRunMs")?
+        } as f64
+            / 1000.;
+        assert!((limit - 0.02..limit + 0.30).contains(&elapsed), "{tel}");
+        assert_eq!(reply["error"], "RUN_TIMEOUT");
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_default_and_invalid_activity_limits() -> Test {
+    let f = Fixture::new()?;
+    let status = output(f.cli("status").output()?, 0)?;
+    let p = &status["policy"];
+    for (key, n) in [
+        ("queueTimeoutSec", 90),
+        ("dispatchTimeoutSec", 60),
+        ("activityExtendSec", 90),
+        ("activityMaxSec", 600),
+        ("totalHardCapSec", 750),
+    ] {
+        assert_eq!(p[key], n);
+    }
+    budgets(&f, json!({"timeoutSec":700}))?;
+    assert_eq!(
+        output(f.cli("status").output()?, 0)?["policy"]["activityMaxSec"],
+        700
+    );
+    for bad in [json!(null), json!(0), json!(86401), json!(2.5)] {
+        budgets(&f, json!({"activityMaxSec":bad}))?;
+        assert_eq!(
+            output(f.cli("status").output()?, 2)?["error"],
+            "INVALID_POLICY"
+        );
+    }
     Ok(())
 }

@@ -1,10 +1,14 @@
 pub mod cua;
+pub mod diff_page;
+pub mod hash;
 pub mod mcp;
 pub mod policy;
 pub mod relay;
 pub mod sandbox;
 pub mod secret_scan;
+pub mod staging;
 pub mod store;
+pub mod telemetry;
 
 #[derive(Debug)]
 pub struct Error(pub u8, pub &'static str);

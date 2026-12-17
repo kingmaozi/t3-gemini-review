@@ -99,6 +99,9 @@ fn acquire_any(paths: &[PathBuf], id: &str, deadline: Instant, timeout: Error) -
     loop {
         let mut retry = false;
         for path in paths {
+            if Instant::now() >= deadline {
+                return Err(timeout);
+            }
             let file = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -148,12 +151,18 @@ fn acquire_any(paths: &[PathBuf], id: &str, deadline: Instant, timeout: Error) -
     }
 }
 
-pub fn acquire_slot(store: &Store, id: &str, deadline: Instant) -> Result<SlotLock> {
+const DEFAULT_MAX_CONCURRENT: usize = 8;
+pub fn acquire_slot(
+    store: &Store,
+    id: &str,
+    deadline: Instant,
+    concurrent: Option<usize>,
+) -> Result<(SlotLock, usize)> {
     let count = match env::var("T3_GEMINI_REVIEW_MAX_CONCURRENT") {
-        Err(env::VarError::NotPresent) => 5,
+        Err(env::VarError::NotPresent) => concurrent.unwrap_or(DEFAULT_MAX_CONCURRENT),
         value => value
             .ok()
-            .and_then(|s| s.parse::<u8>().ok())
+            .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| (1..=16).contains(n))
             .ok_or(Error(2, "INVALID_CONCURRENCY"))?,
     };
@@ -162,14 +171,22 @@ pub fn acquire_slot(store: &Store, id: &str, deadline: Instant) -> Result<SlotLo
     let paths: Vec<_> = (0..count)
         .map(|n| dir.join(format!("slot-{n}.lock")))
         .collect();
-    acquire_any(&paths, id, deadline, Error(4, "REVIEW_TIMEOUT"))
+    let guard = acquire_any(&paths, id, deadline, Error(4, "REVIEW_TIMEOUT"))?;
+    let index = paths
+        .iter()
+        .position(|p| p == &guard.path)
+        .ok_or(Error(2, "INVALID_SLOT"))?;
+    Ok((guard, index))
 }
 
-pub fn acquire(store: &Store, id: &str, deadline: Instant) -> Result<DispatchLock> {
-    let wait = timing("LOCK_TIMEOUT", 120000)?;
+pub fn acquire_dispatch(store: &Store, id: &str, deadline: Instant) -> Result<DispatchLock> {
     let left = remaining(deadline)?;
+    let wait = timing("LOCK_TIMEOUT", left.as_millis() as u64 + 1)?;
     let (until, error) = if wait < left {
-        (Instant::now() + wait, Error(4, "DISPATCH_LOCK_TIMEOUT"))
+        (
+            deadline.min(Instant::now() + wait),
+            Error(4, "DISPATCH_LOCK_TIMEOUT"),
+        )
     } else {
         (deadline, Error(4, "REVIEW_TIMEOUT"))
     };

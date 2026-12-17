@@ -1,20 +1,23 @@
 use super::{BAD_ARGS, Options};
 use crate::{
-    Error, Result,
-    cua::{self, Driver},
+    Error, Result, cua,
     policy::Policy,
-    sandbox::check_target,
     secret_scan,
     store::{self, Store},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{
+    io::{BufReader, Read},
+    path::PathBuf,
+};
 
 pub(super) struct Advice {
     pub mode: String,
     pub allowed: Vec<String>,
     pub focus: Vec<String>,
     pub patch_out: Option<PathBuf>,
+    pub retry_from: Option<String>,
+    pub diag_file: Option<PathBuf>,
 }
 
 impl Default for Advice {
@@ -24,11 +27,63 @@ impl Default for Advice {
             allowed: Vec::new(),
             focus: Vec::new(),
             patch_out: None,
+            retry_from: None,
+            diag_file: None,
         }
     }
 }
 
 impl Advice {
+    fn retry_context(&self, store: &Store, task: &mut Value) -> Result<()> {
+        let mut context = json!({});
+        if let Some(path) = &self.diag_file {
+            let mut bytes = Vec::new();
+            store::read_regular(path)?
+                .take(16385)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 16384 {
+                return Err(Error(2, "DIAGNOSTICS_TOO_LARGE"));
+            }
+            let text = String::from_utf8(bytes).map_err(|_| BAD_ARGS)?;
+            secret_scan::scan_brief(&text)?;
+            context["diagnostics"] = Value::String(text);
+        }
+        if let Some(id) = &self.retry_from {
+            let prev = store.task(id)?;
+            if prev["repoRoot"] != task["repoRoot"] {
+                return Err(Error(2, "REPO_ROOT_MISMATCH"));
+            }
+            if prev.get("retryFrom").is_some() {
+                return Err(Error(2, "MAX_RETRY_DEPTH_EXCEEDED"));
+            }
+            if prev["kind"] != "advise" || prev["mode"] != "patch" {
+                return Err(BAD_ARGS);
+            }
+            let result: Value = serde_json::from_reader(BufReader::new(store::read_regular(
+                &store.path(id, true)?,
+            )?))?;
+            if result["task_id"] != id.as_str()
+                || result["kind"] != "advise"
+                || result["mode"] != "patch"
+            {
+                return Err(BAD_ARGS);
+            }
+            crate::mcp::verify(store, &prev, &result)?;
+            let patch = result["patch"].as_str().ok_or(BAD_ARGS)?;
+            let summary = result["summary"].as_str().ok_or(BAD_ARGS)?;
+            secret_scan::scan_brief(patch)?;
+            secret_scan::scan_brief(summary)?;
+            context["patch"] = json!(crate::sandbox::clip(patch, 24 * 1024));
+            context["patchTruncated"] = json!(patch.len() > 24 * 1024);
+            context["summary"] = json!(crate::sandbox::clip(summary, 4096));
+            task["retryFrom"] = json!(id);
+        }
+        if self.retry_from.is_some() || self.diag_file.is_some() {
+            task["retryContext"] = context;
+        }
+        Ok(())
+    }
+
     pub fn execute(&self, opt: &Options, store: &Store, id: &str) -> Result<(u8, Value)> {
         let brief = opt
             .brief
@@ -36,37 +91,35 @@ impl Advice {
             .filter(|s| !s.trim().is_empty())
             .ok_or(BAD_ARGS)?;
         if !matches!(self.mode.as_str(), "plan" | "patch")
+            || (self.mode != "patch" && (self.retry_from.is_some() || self.diag_file.is_some()))
             || (self.patch_out.is_some() && (self.mode != "patch" || self.patch_out == opt.out))
         {
             return Err(BAD_ARGS);
         }
         secret_scan::scan_brief(brief)?;
-        for path in self.allowed.iter().chain(&self.focus) {
-            check_target(path)?;
-        }
-        let head = Command::new("git")
+        let root = super::resolve_repo_root(&opt.cwd)?;
+        let focus = super::normalize(&opt.cwd, &root, &self.focus)?;
+        let allowed = super::normalize(&opt.cwd, &root, &self.allowed)?;
+        let head = super::git(&root)
             .args(["rev-parse", "--verify", "HEAD"])
-            .current_dir(&opt.cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .output()?;
         let head = head
             .status
             .success()
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
-        let mut task = json!({"taskId":id,"kind":"advise","mode":self.mode,"repoRoot":opt.cwd,
-            "repo":opt.cwd.file_name().and_then(|s|s.to_str()),"head":head,"brief":brief,
-            "allowedPaths":self.allowed,"focusFiles":self.focus});
+        let mut task = json!({"taskId":id,"kind":"advise","mode":self.mode,"repoRoot":root,
+            "repo":root.file_name().and_then(|s|s.to_str()),"head":head,"brief":brief,
+            "allowedPaths":allowed,"focusFiles":focus});
+        if self.mode == "patch" {
+            self.retry_context(store, &mut task)?;
+            crate::staging::init_staging(store, &task)?;
+        }
         store::atomic(&store.path(id, false)?, &serde_json::to_vec_pretty(&task)?)?;
         if opt.dry_run {
             task["dryRun"] = json!(true);
             return Ok((0, task));
         }
-        let timeout = match opt.timeout {
-            Some(t) => t,
-            None => Duration::from_secs(Policy::advice_timeout()?),
-        };
-        let result = cua::run(&Driver::check()?, store, &task, timeout)?;
+        let result = cua::run(store, &task, &Policy::for_advice()?, opt.timeout)?;
         if let Some(out) = &opt.out {
             store::atomic(out, report(&task, &result).as_bytes())?;
         }

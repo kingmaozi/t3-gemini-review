@@ -56,7 +56,7 @@ pub fn advice() -> Value {
         json!({
             "task_id":id(),"mode":{"type":"string","enum":["plan","patch"]},"summary":text(),
             "plan":{"type":"array","items":step,"minItems":1},
-            "invariants":strings,"test_cases":strings,"patch":{"type":"string"},"risks":strings
+            "invariants":strings,"test_cases":strings,"patch":{"type":"string"},"patchReceipt":{"type":"object"},"telemetry":{"type":"object"},"risks":strings
         }),
         &[
             "task_id",
@@ -78,45 +78,98 @@ fn valid_lines(s: &str) -> bool {
     let (first, last) = s.split_once('-').unwrap_or((s, s));
     matches!((parse(first),parse(last)),(Some(a),Some(b)) if a<=b)
 }
-// Only the keywords advertised by this registry are supported.
+// Annotations (description, default) never constrain the input. Report paths,
+// not argument values: edits and diagnostics may contain private source text.
 pub fn valid(schema: &Value, value: &Value) -> bool {
+    validate(schema, value, "$").is_ok()
+}
+pub fn validate(schema: &Value, value: &Value, path: &str) -> std::result::Result<(), String> {
     if let Some(options) = schema["oneOf"].as_array() {
-        return options.iter().any(|s| valid(s, value));
+        if options.iter().any(|s| valid(s, value)) {
+            return Ok(());
+        }
+        return Err(format!("{path}: expected one of {options:?}"));
     }
-    match schema["type"].as_str() {
-        Some("object") => value.as_object().is_some_and(|obj| {
-            schema["required"].as_array().is_some_and(|keys| {
-                keys.iter()
-                    .all(|key| key.as_str().is_some_and(|k| obj.contains_key(k)))
-            }) && obj
-                .iter()
-                .all(|(key, v)| valid(&schema["properties"][key], v))
-        }),
-        Some("array") => value.as_array().is_some_and(|a| {
-            a.len() as u64 >= schema["minItems"].as_u64().unwrap_or(0)
-                && a.iter().all(|v| valid(&schema["items"], v))
-        }),
-        Some("boolean") => value.is_boolean(),
-        Some("integer") => value
-            .as_u64()
-            .is_some_and(|n| n >= 1 && n <= schema["maximum"].as_u64().unwrap_or(MAX)),
-        Some("string") => value.as_str().is_some_and(|s| {
-            schema["enum"]
+    let kind = schema["type"].as_str().unwrap_or("unknown");
+    let wrong = || format!("{path}: expected {kind}");
+    match kind {
+        "object" => {
+            let obj = value.as_object().ok_or_else(wrong)?;
+            let Some(props) = schema.get("properties") else {
+                return Ok(());
+            };
+            for key in schema["required"]
                 .as_array()
-                .is_none_or(|opts| opts.contains(value))
-                && schema["maxLength"]
-                    .as_u64()
-                    .is_none_or(|m| s.chars().count() <= m as usize)
-                && match schema["pattern"].as_str() {
-                    None => true,
-                    Some(ID) => store::validate_id(s).is_ok(),
-                    Some(LINE) => valid_lines(s),
-                    Some(NONEMPTY) => !s.trim().is_empty(),
-                    _ => false,
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !obj.contains_key(key) {
+                    return Err(format!("{path}.{key}: missing required field"));
                 }
-        }),
-        _ => false,
+            }
+            for (key, v) in obj {
+                let Some(prop) = props.get(key) else {
+                    return Err(format!(
+                        "{path}.{}: unexpected field",
+                        crate::sandbox::clip(key, 80)
+                    ));
+                };
+                validate(prop, v, &format!("{path}.{key}"))?;
+            }
+        }
+        "array" => {
+            let items = value.as_array().ok_or_else(wrong)?;
+            let min = schema["minItems"].as_u64().unwrap_or(0);
+            let max = schema["maxItems"].as_u64().unwrap_or(MAX);
+            if !(min..=max).contains(&(items.len() as u64)) {
+                return Err(format!("{path}: expected {min}..={max} items"));
+            }
+            for (i, v) in items.iter().enumerate() {
+                validate(&schema["items"], v, &format!("{path}[{i}]"))?;
+            }
+        }
+        "integer" => {
+            let min = schema["minimum"].as_u64().unwrap_or(0);
+            let max = schema["maximum"].as_u64().unwrap_or(MAX);
+            if !value.as_u64().is_some_and(|n| (min..=max).contains(&n)) {
+                return Err(format!("{path}: expected integer in {min}..={max}"));
+            }
+        }
+        "string" => {
+            let s = value.as_str().ok_or_else(wrong)?;
+            if let Some(opts) = schema["enum"].as_array()
+                && !opts.contains(value)
+            {
+                return Err(format!("{path}: expected one of {}", schema["enum"]));
+            }
+            if let Some(max) = schema["maxLength"].as_u64()
+                && s.chars().count() as u64 > max
+            {
+                return Err(format!("{path}: maximum length {max}"));
+            }
+            if let Some(min) = schema["minLength"].as_u64()
+                && (s.chars().count() as u64) < min
+            {
+                return Err(format!("{path}: minimum length {min}"));
+            }
+            match schema["pattern"].as_str() {
+                None => (),
+                Some(ID) if store::validate_id(s).is_ok() => (),
+                Some(LINE) if valid_lines(s) => (),
+                Some(NONEMPTY) if !s.trim().is_empty() => (),
+                _ => {
+                    return Err(format!(
+                        "{path}: invalid string, expected pattern {}",
+                        schema["pattern"]
+                    ));
+                }
+            }
+        }
+        "boolean" if value.is_boolean() => (),
+        _ => return Err(wrong()),
     }
+    Ok(())
 }
 pub fn validate_result(payload: &Value) -> Result<()> {
     if !valid(&submission(), payload)
@@ -128,4 +181,32 @@ pub fn validate_result(payload: &Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn read_file() -> Value {
+    let fields = json!({"rel_path":text(),"start_line":positive(),"end_line":positive()});
+    let mut props = fields.clone();
+    props["task_id"] = id();
+    props["requests"] =
+        json!({"type":"array","minItems":1,"maxItems":12,"items":object(fields,&["rel_path"])});
+    object(props, &["task_id"])
+}
+
+pub fn stage() -> Value {
+    let mut path = text();
+    path["description"] = json!("Path relative to repoRoot, within allowedPaths.");
+    let item = object(
+        json!({
+            "op":{"type":"string","enum":["replace","create"],"description":"Edit kind: 'replace' needs path+old_text+new_text; 'create' needs path+content."},
+            "path":path,
+            "old_text":{"type":"string","description":"Exact unique substring to replace (required for op='replace', omit line-number prefixes)."},
+            "new_text":{"type":"string","description":"Replacement text (required for op='replace')."},
+            "content":{"type":"string","description":"Full file content (required for op='create')."}
+        }),
+        &["op", "path"],
+    );
+    object(
+        json!({"task_id":id(),"edits":{"type":"array","minItems":1,"items":item}}),
+        &["task_id", "edits"],
+    )
 }

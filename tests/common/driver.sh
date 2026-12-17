@@ -134,7 +134,10 @@ case "$tool" in
                     plan|patch|forged)
                         grep -q "$id type_text .*advise_submit_result" calls
                         patch=''
-                        if [ "$MOCK_MODE" != plan ]; then
+                        if [ "$MOCK_MODE" = patch ]; then
+                            grep -q "$id type_text .*advise_stage_edits" calls
+                            printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"advise_stage_edits","arguments":{"task_id":"%s","edits":[{"op":"replace","path":"src/lib.rs","old_text":"old","new_text":"new"}]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError
+                        elif [ "$MOCK_MODE" = forged ]; then
                             patch=',"patch":"--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"'
                         fi
                         if [ "$MOCK_MODE" = forged ]; then

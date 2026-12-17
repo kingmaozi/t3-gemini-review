@@ -75,8 +75,22 @@ pub struct Store {
 impl Store {
     pub fn open() -> Result<Self> {
         let home = setting("T3_GEMINI_REVIEW_HOME", ".t3/run/gemini-review")?;
-        private_dir(&home)?;
-        for name in ["tasks", "results"] {
+        // A configured alias may point to an existing private queue. Never
+        // chmod a symlink target or follow links in the queue itself.
+        let home = if std::env::var_os("T3_GEMINI_REVIEW_HOME").is_some_and(|s| !s.is_empty())
+            && home.is_symlink()
+        {
+            let target = home.canonicalize()?;
+            let info = fs::symlink_metadata(&target)?;
+            if !info.is_dir() || info.permissions().mode() & 0o7777 != 0o700 {
+                return Err(Error(2, "Invalid queue directory"));
+            }
+            target
+        } else {
+            private_dir(&home)?;
+            home
+        };
+        for name in ["tasks", "results", "telemetry", "staging", "receipts"] {
             private_dir(&home.join(name))?
         }
         Ok(Self { home })
@@ -97,4 +111,46 @@ impl Store {
         }
         Ok(task)
     }
+}
+
+// Persistent lock inode: never unlink it while a waiter can hold a descriptor.
+pub(crate) fn lock(path: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(Error(2, "Invalid lock"));
+    }
+    f.lock()?;
+    Ok(f)
+}
+impl Store {
+    pub(crate) fn terminal(&self, id: &str) -> Result<File> {
+        lock(&self.path(id, true)?.with_extension("lock"))
+    }
+    pub(crate) fn ensure_open(&self, id: &str) -> Result<()> {
+        if self.path(id, true)?.try_exists()?
+            || self
+                .home
+                .join(format!("telemetry/{id}.json"))
+                .try_exists()?
+        {
+            return Err(Error(2, "TASK_TERMINAL"));
+        }
+        Ok(())
+    }
+}
+pub(crate) fn timestamp() -> Result<String> {
+    let time = std::process::Command::new("/bin/date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()?;
+    if !time.status.success() {
+        return Err(Error(2, "Timestamp unavailable"));
+    }
+    Ok(String::from_utf8_lossy(&time.stdout).trim().to_owned())
 }
