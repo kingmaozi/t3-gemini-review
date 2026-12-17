@@ -104,7 +104,7 @@ fn added_secrets_and_diff_headers() -> Test {
         "+++ b/.env.production".to_owned(),
         "rename from secrets/.ENV".to_owned(),
         "diff --git \"a/a b/.env\" \"b/ok\"".to_owned(),
-        "+-----BEGIN RSA PRIVATE KEY-----".to_owned(),
+        concat!("+-----BEGIN RSA ", "PRIVATE KEY-----").to_owned(),
         format!("+AKIA{fake}"),
         format!("+ghp_{fake}"),
         format!("+sk-{fake}"),
@@ -679,5 +679,220 @@ fn v2_retry_context_and_rejections() -> Test {
     fs::write(&diag, format!("sk-{}", "x".repeat(25)))?;
     output(retry(prev).output()?, 11)?;
     assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn policy_model_normalization_and_rejection() -> Test {
+    let f = Fixture::new()?;
+    let path = f.dir.join("policy.json");
+    let base: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for (raw, expected) in [("carbon", "Carbon"), ("CARBON", "Carbon"), ("neon", "Neon")] {
+        let mut p = base.clone();
+        p["model"] = json!(raw);
+        fs::write(&path, p.to_string())?;
+        let status = output(f.cli("status").output()?, 0)?;
+        assert_eq!(status["policy"]["model"], expected);
+    }
+    for bad in [json!("Hydrogen"), json!(""), json!(123), json!(null)] {
+        let mut p = base.clone();
+        p["model"] = bad;
+        fs::write(&path, p.to_string())?;
+        assert_eq!(
+            output(f.cli("status").output()?, 2)?["error"],
+            "INVALID_POLICY"
+        );
+    }
+    let mut budget = base;
+    budget["timeoutSec"] = json!(1800);
+    budget["activityExtendSec"] = json!(300);
+    budget["activityMaxSec"] = json!(1800);
+    budget["totalHardCapSec"] = json!(1950);
+    fs::write(&path, budget.to_string())?;
+    let status = output(f.cli("status").output()?, 0)?;
+    let p = &status["policy"];
+    assert_eq!(p["model"], "Neon");
+    assert_eq!(p["timeoutSec"], 1800);
+    assert_eq!(p["activityExtendSec"], 300);
+    assert_eq!(p["activityMaxSec"], 1800);
+    assert_eq!(p["totalHardCapSec"], 1950);
+    Ok(())
+}
+
+#[test]
+fn model_priority_cli_env_policy() -> Test {
+    let f = Fixture::new()?;
+    let path = f.dir.join("policy.json");
+    let base: Value = serde_json::from_slice(&fs::read(&path)?)?;
+
+    let mut carbon_policy = base.clone();
+    carbon_policy["model"] = json!("Carbon");
+    fs::write(&path, carbon_policy.to_string())?;
+    let res = output(f.cli("run").env("MOCK_MODE", "carbon").output()?, 0)?;
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let tel: Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+
+    fs::write(&path, base.to_string())?;
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbon")
+            .env("T3_GEMINI_REVIEW_MODEL", "carbon")
+            .output()?,
+        0,
+    )?;
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let tel: Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbon")
+            .env("T3_GEMINI_REVIEW_MODEL", "Neon")
+            .args(["--model", "carbon"])
+            .output()?,
+        0,
+    )?;
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let tel: Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+
+    output(f.cli("run").args(["--model", "Hydrogen"]).output()?, 2)?;
+    output(f.cli("run").arg("--model=").output()?, 2)?;
+    output(
+        f.cli("run")
+            .env("T3_GEMINI_REVIEW_MODEL", "Hydrogen")
+            .output()?,
+        2,
+    )?;
+    for cmd in ["advise", "audit"] {
+        output(
+            f.cli(cmd)
+                .args(["--dry-run", "--brief", "goal", "--model", "Hydrogen"])
+                .output()?,
+            2,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn carbon_auto_switch() -> Test {
+    let f = Fixture::new()?;
+    let report = f.dir.join("report.md");
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbon")
+            .args(["--model", "carbon", "--out"])
+            .arg(&report)
+            .output()?,
+        0,
+    )?;
+    assert_eq!(res["verdict"], "PASS");
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(calls.contains(":3\""), "{calls}");
+    assert!(calls.contains(":10\""), "{calls}");
+    let tel: Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+    let md = fs::read_to_string(&report)?;
+    assert!(md.contains("# Gemini Carbon 审查 · PASS"), "{md}");
+    Ok(())
+}
+
+#[test]
+fn carbon_audit_report_title() -> Test {
+    let f = Fixture::new()?;
+    let report = f.dir.join("audit.md");
+    let res = output(
+        f.cli("audit")
+            .env("MOCK_MODE", "carbonaudit")
+            .args([
+                "--model",
+                "carbon",
+                "--brief",
+                "hunt bugs",
+                "--focus",
+                "src/lib.rs",
+                "--out",
+            ])
+            .arg(&report)
+            .output()?,
+        0,
+    )?;
+    assert_eq!(res["verdict"], "BLOCK");
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let tel: Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+    let md = fs::read_to_string(&report)?;
+    assert!(md.contains("# Gemini Carbon 扫仓找 Bug · BLOCK"), "{md}");
+    Ok(())
+}
+
+#[test]
+fn pack_persists_resolved_model_and_validates_env_before_landing() -> Test {
+    let f = Fixture::new()?;
+    let saved_model = |task: &Value| -> Test<String> {
+        let id = task["taskId"].as_str().ok_or("taskId")?;
+        let saved: Value =
+            serde_json::from_slice(&fs::read(f.queue.join(format!("tasks/{id}.json")))?)?;
+        assert_eq!(saved, *task);
+        Ok(saved["model"].as_str().ok_or("saved model")?.to_owned())
+    };
+    let task = output(f.cli("pack").args(["--model", "Carbon"]).output()?, 0)?;
+    assert_eq!(task["model"], "Carbon");
+    assert_eq!(saved_model(&task)?, "Carbon");
+
+    let before = fs::read_dir(f.queue.join("tasks"))?.count();
+    let bad = output(
+        f.cli("pack")
+            .env("T3_GEMINI_REVIEW_MODEL", "Hydrogen")
+            .output()?,
+        2,
+    )?;
+    assert_eq!(bad["error"], "INVALID_ARGUMENTS");
+    assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), before);
+
+    let path = f.dir.join("policy.json");
+    let mut p: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    p["model"] = json!("Carbon");
+    fs::write(&path, p.to_string())?;
+    let task = output(f.cli("pack").output()?, 0)?;
+    assert_eq!(task["model"], "Carbon");
+    assert_eq!(saved_model(&task)?, "Carbon");
+    Ok(())
+}
+
+#[test]
+fn empty_model_env_is_rejected_without_cli_override() -> Test {
+    let f = Fixture::new()?;
+    for raw in ["", "   "] {
+        output(
+            f.cli("run")
+                .env("T3_GEMINI_REVIEW_MODEL", raw)
+                .arg("--dry-run")
+                .output()?,
+            2,
+        )?;
+    }
+    let before = fs::read_dir(f.queue.join("tasks"))?.count();
+    let bad = output(f.cli("pack").env("T3_GEMINI_REVIEW_MODEL", "").output()?, 2)?;
+    assert_eq!(bad["error"], "INVALID_ARGUMENTS");
+    assert_eq!(fs::read_dir(f.queue.join("tasks"))?.count(), before);
+
+    // An explicit valid --model keeps highest priority over a bad env value.
+    let task = output(
+        f.cli("pack")
+            .env("T3_GEMINI_REVIEW_MODEL", "")
+            .args(["--model", "Carbon"])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(task["model"], "Carbon");
     Ok(())
 }

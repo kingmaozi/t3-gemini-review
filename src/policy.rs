@@ -1,6 +1,7 @@
 use crate::{Error, Result, setting, store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::env;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +12,8 @@ pub struct Policy {
     allow_red_hard: bool,
     max_round: u8,
     pub timeout_sec: u64,
+    #[serde(default = "model_default")]
+    pub model: String,
     #[serde(default = "queue_default")]
     pub queue_timeout_sec: u64,
     #[serde(default = "dispatch_default")]
@@ -54,6 +57,18 @@ fn extend_default() -> u64 {
 fn hard_default() -> u64 {
     750
 }
+fn model_default() -> String {
+    "Neon".into()
+}
+pub(crate) fn normalize_model(value: &str) -> Option<&'static str> {
+    if value.eq_ignore_ascii_case("neon") {
+        Some("Neon")
+    } else if value.eq_ignore_ascii_case("carbon") {
+        Some("Carbon")
+    } else {
+        None
+    }
+}
 
 impl Policy {
     pub(crate) fn for_advice() -> Result<Self> {
@@ -67,6 +82,7 @@ impl Policy {
             allow_red_hard: false,
             max_round: 1,
             timeout_sec: 180,
+            model: model_default(),
             max_concurrent: None,
             queue_timeout_sec: queue_default(),
             dispatch_timeout_sec: dispatch_default(),
@@ -75,6 +91,20 @@ impl Policy {
             total_hard_cap_sec: hard_default(),
             other: Map::new(),
         })
+    }
+    pub fn resolve_model(&self, cli: Option<&str>) -> Result<String> {
+        if let Some(raw) = cli {
+            return normalize_model(raw)
+                .map(str::to_owned)
+                .ok_or(Error(2, "INVALID_ARGUMENTS"));
+        }
+        match env::var("T3_GEMINI_REVIEW_MODEL") {
+            Ok(raw) => normalize_model(raw.trim())
+                .map(str::to_owned)
+                .ok_or(Error(2, "INVALID_ARGUMENTS")),
+            Err(env::VarError::NotPresent) => Ok(self.model.clone()),
+            Err(env::VarError::NotUnicode(_)) => Err(Error(2, "INVALID_ARGUMENTS")),
+        }
     }
     pub(crate) fn activity_max(&self) -> u64 {
         self.activity_max_sec.unwrap_or(600.max(self.timeout_sec))
@@ -104,6 +134,9 @@ impl Policy {
         if p.timeout_sec <= 86400 {
             p.activity_max_sec = Some(p.activity_max());
         }
+        p.model = normalize_model(&p.model)
+            .ok_or(Error(2, "INVALID_POLICY"))?
+            .to_owned();
         Ok(p)
     }
     pub fn save(&self) -> Result<()> {

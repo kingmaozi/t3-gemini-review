@@ -52,6 +52,7 @@ impl Fixture {
             .env("MOCK_MCP", env!("CARGO_BIN_EXE_gemini-review-mcp"))
             .env("MOCK_MODE", "pass")
             .env_remove("T3_GEMINI_REVIEW_MAX_CONCURRENT")
+            .env_remove("T3_GEMINI_REVIEW_MODEL")
             .env("T3_GEMINI_REVIEW_UI_RETRY_MS", "400")
             .env("T3_GEMINI_REVIEW_POLL_MS", "10")
             .env("T3_GEMINI_REVIEW_SETTLE_MS", "15")

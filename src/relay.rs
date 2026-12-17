@@ -31,6 +31,7 @@ struct Options {
     brief: Option<String>,
     timeout: Option<Duration>,
     out: Option<PathBuf>,
+    model: Option<String>,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>, mode: &str) -> Result<Self> {
@@ -47,6 +48,7 @@ impl Options {
             brief: None,
             timeout: None,
             out: None,
+            model: None,
         };
         let mut has_author = false;
         while let Some(item) = args.next() {
@@ -106,6 +108,11 @@ impl Options {
                 "--brief" => opt.brief = Some(value()?),
                 "--base" if mode == "review" => opt.base = Some(value()?),
                 "--out" => opt.out = Some(value()?.into()),
+                "--model" => {
+                    let raw = value()?;
+                    let norm = crate::policy::normalize_model(&raw).ok_or(BAD_ARGS)?;
+                    opt.model = Some(norm.to_owned());
+                }
                 _ => return Err(BAD_ARGS),
             }
         }
@@ -175,14 +182,14 @@ impl Options {
         info["repoRoot"] = json!(root);
         Ok((info, fs::read_to_string(&tmp.0)?))
     }
-    fn pack(&self, store: &Store, id: &str) -> Result<Value> {
+    fn pack(&self, store: &Store, id: &str, model: &str) -> Result<Value> {
         let (info, diff) = self.collect(store)?;
         let files = info
             .get("files")
             .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
             .transpose()?;
         let paths = secret_scan::scan(&diff, files.as_deref().unwrap_or_default())?;
-        let task = json!({"taskId":id,"kind":"review","repoRoot":info["repoRoot"],"repo":info["repo"],"head":info["head"],"base":info["base"],
+        let task = json!({"taskId":id,"kind":"review","model":model,"repoRoot":info["repoRoot"],"repo":info["repo"],"head":info["head"],"base":info["base"],
             "snapshotHash":info["snapshotHash"],"author":self.author,"round":self.round,"lane":info["lane"],
             "files":files.unwrap_or(paths),"reviewHints":info.get("reviewPromptHints").cloned().unwrap_or_else(||json!([])),
             "reReviewNote":info["reReviewNote"],"brief":self.brief.as_deref().unwrap_or("只读审查本次改动及受影响调用链，先核对测试差异，按证据区分 BLOCK 与 NOTE。"),"diff":diff});
@@ -238,13 +245,20 @@ fn report(task: &Value, result: &Value) -> String {
     fn text(v: &Value) -> &str {
         v.as_str().unwrap_or("")
     }
+    let model = task["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Neon");
     let mut lines = if task["kind"] == "audit" {
         let head = task["head"]
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("NO_HEAD");
         vec![
-            format!("# Gemini Neon 扫仓找 Bug · {}\n", text(&result["verdict"])),
+            format!(
+                "# Gemini {model} 扫仓找 Bug · {}\n",
+                text(&result["verdict"])
+            ),
             format!(
                 "{} · {} · {}\n",
                 text(&task["repo"]),
@@ -255,7 +269,7 @@ fn report(task: &Value, result: &Value) -> String {
         ]
     } else {
         vec![
-            format!("# Gemini Neon 审查 · {}\n", text(&result["verdict"])),
+            format!("# Gemini {model} 审查 · {}\n", text(&result["verdict"])),
             format!(
                 "{} · {} · R{} · {}\n",
                 text(&task["repo"]),
@@ -353,17 +367,21 @@ pub fn execute(mut args: impl Iterator<Item = String>) -> Result<(u8, Value)> {
     if command == "audit" {
         return opt.audit.execute(&opt, &store, &id);
     }
-    let mut task = opt.pack(&store, &id)?;
+    let pack_model = Policy::for_advice()?.resolve_model(opt.model.as_deref())?;
+    let mut task = opt.pack(&store, &id, &pack_model)?;
     if command == "pack" {
         return Ok((0, task));
     }
     let policy = Policy::load()?;
+    let model = policy.resolve_model(opt.model.as_deref())?;
+    task["model"] = json!(model);
+    store::atomic(&store.path(&id, false)?, &serde_json::to_vec_pretty(&task)?)?;
     if opt.dry_run {
         Driver::check()?;
         task["dryRun"] = json!(true);
         return Ok((0, task));
     }
-    let mut result = cua::run(&store, &task, &policy, opt.timeout)?;
+    let mut result = cua::run(&store, &task, &policy, opt.timeout, &model)?;
     if let Some(path) = opt.out {
         store::atomic(&path, report(&task, &result).as_bytes())?
     }

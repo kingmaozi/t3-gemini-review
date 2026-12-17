@@ -35,6 +35,10 @@ description: "Worker Fusion、Explorer Fusion 与 gemini-review 技能：将本�
 
 每段独立起算。模型调用 MCP 后，执行期限可延至最后活动时间加 `activityExtendSec`（默认 90）。模型期最多 `activityMaxSec`（默认 600，不低于 `timeoutSec`）。三段共用 `totalHardCapSec`（默认 750），显式 `--timeout` 可进一步压低总上限，支持小数。超时退出 4，错误名与 `telemetry/<id>.json` 的 `errorCode` 一致。
 
+### 模型选择（Neon / Carbon）
+
+策略 `policy.model` 支持 `"Neon"` 与 `"Carbon"`（省略时默认 `"Neon"`，向后兼容旧策略），命令行可用 `--model <Neon|Carbon>` 或环境变量 `T3_GEMINI_REVIEW_MODEL` 覆盖。优先级为 `--model` > `T3_GEMINI_REVIEW_MODEL` > `policy.model` > `"Neon"`。派发时自动通过 AX 切换模型（已命中时零额外点击），遥测写入 `model` 字段且 Markdown 报告标题动态展示当前模型名。使用 Carbon 时建议采用 30 分钟预算策略：`timeoutSec: 1800`、`activityExtendSec: 300`、`activityMaxSec: 1800`、`totalHardCapSec: 1950`。
+
 ## 一、默认开启的三种模式
 
 ### 1. `gemini-review`：全量承接 coding 审查 + frontend 回落 Astra 写码时的前端独立盲审（本地 AGY Neon high 仅作备用）

@@ -80,6 +80,10 @@ install -m 755 target/release/t3-gemini-review "$HOME/.t3/bin/"
 
 每段独立起算。模型调用 MCP 后，执行期限可延至最后活动时间加 `activityExtendSec`（默认 90）。模型期最多 `activityMaxSec`（默认 600，不低于 `timeoutSec`）。三段共用 `totalHardCapSec`（默认 750），显式 `--timeout` 可进一步压低总上限，支持小数。超时退出 4，错误名与 `telemetry/<id>.json` 的 `errorCode` 一致。
 
+### 模型选择（Neon / Carbon）
+
+`run`、`pack`、`advise`、`audit` 支持在 `Neon` 与 `Carbon` 之间配置目标模型（策略 `policy.model` 接受 `"Neon"` / `"Carbon"`，省略时默认 `"Neon"` 以向后兼容旧策略）。解析优先级为 `--model` > 环境变量 `T3_GEMINI_REVIEW_MODEL` > `policy.model` > `"Neon"`，非法值退出 2。派发时若当前窗口模型未命中目标，CLI 通过 AX 自动打开模型选择器切换（已命中时零额外点击），遥测文件 `telemetry/<id>.json` 写入 `model` 字段，Markdown 报告标题动态展示当前模型名。使用 Carbon 进行重度任务时，建议在策略中配置 30 分钟预算：`timeoutSec: 1800`、`activityExtendSec: 300`、`activityMaxSec: 1800`、`totalHardCapSec: 1950`。
+
 ## Worker Fusion 实施顾问
 
 `worker` 遇到跨文件实现、复杂边界、陌生模块或首次审查打回，使用 `advise`。先确认项目允许 Gemini.app 读取仓库。明确给出任务目标和接口契约，去掉密钥与个人信息。默认模式为 `plan`，不需要已有改动或门禁快照。

@@ -32,6 +32,7 @@ case "$tool" in
     get_window_state)
         case "$arg" in *'"window_id":8'*) ;; *) exit 35;; esac
         extra=''
+        degraded_reason=null
         case "$arg" in
             *send_button*stop_button*)
                 assert_dispatch_owner
@@ -66,11 +67,30 @@ case "$tool" in
                 row='[1] AXButton 发起新对话'
                 if [ "$MOCK_MODE" = menu ]; then row=''; fi ;;
             *chat-input-mode*)
-                model=Neon
+                if [ -f "curmodel-$id" ]; then
+                    IFS= read -r model < "curmodel-$id" || true
+                elif [ "$MOCK_MODE" = carboninit ]; then
+                    model=Carbon
+                else
+                    model=Neon
+                fi
                 if [ "$MOCK_MODE" = other ]; then model=NeonX; fi
                 mode=切换到任务
                 if [ -f "switched-$id" ] && [ "$MOCK_MODE" != mode ]; then mode=切换到对话; fi
-                row="[2] AXButton id=chat-input-mode-assign $mode\n[3] AXButton id=tab_stop_model_selector $model\n[4] AXTextArea"
+                row="[2] AXButton id=chat-input-mode-assign $mode\n[3] AXButton id=tab_stop_model_selector (${model}，选择模型)\n[4] AXTextArea"
+                if [ -f "menuopen-$id" ]; then
+                    case "$MOCK_MODE" in
+                        other) ;;
+                        carbonfail) row="$row\n[11] AXButton (更深入的分析、4 Neon)" ;;
+                        carbonshadow) row="$row\n[8] AXButton (Carbon 项目讨论) [id=sidebar.conversation.c_1]\n[10] AXButton (代码和复杂工作、4 Carbon)\n[11] AXButton (更深入的分析、4 Neon)" ;;
+                        carbonambiguous) row="$row\n[10] AXButton (代码和复杂工作、4 Carbon)\n[12] AXButton (代码和复杂工作、4 Carbon)\n[11] AXButton (更深入的分析、4 Neon)" ;;
+                        *) row="$row\n[10] AXButton (代码和复杂工作、4 Carbon)\n[11] AXButton (更深入的分析、4 Neon)" ;;
+                    esac
+                    case "$MOCK_MODE" in
+                        carbontruncated) extra=',"truncated":true' ;;
+                        carbondegraded) degraded_reason='"partial AX tree"' ;;
+                    esac
+                fi
                 if [ "$MOCK_MODE" = delayed ]; then
                     if [ ! -f "new-$id" ]; then : > "new-$id"; row=''
                     elif [ -f "switched-$id" ] && [ ! -f "anim-$id" ]; then
@@ -96,7 +116,7 @@ case "$tool" in
                     : > "ready-$id"; row="[4] AXTextArea value=$id"
                 fi ;;
         esac
-        printf '{"result":{"snapshot_id":"s00000001","elements_complete":false,"degraded_reason":null,"tree_markdown":"%s"%s}}\n' "$row" "$extra" ;;
+        printf '{"result":{"snapshot_id":"s00000001","elements_complete":false,"degraded_reason":%s,"tree_markdown":"%s"%s}}\n' "$degraded_reason" "$row" "$extra" ;;
     invoke_menu)
         case "$arg" in *'"path":["文件","发起新对话"]'*) ;; *) exit 36;; esac
         echo '{}' ;;
@@ -116,6 +136,9 @@ case "$tool" in
         case "$arg" in
             *:1\"*) ;;
             *:2\"*) [ ! -f "switched-$id" ] || exit 43; : > "switched-$id" ;;
+            *:3\"*) : > "menuopen-$id" ;;
+            *:10\"*|*:12\"*) printf '%s\n' Carbon > "curmodel-$id"; rm -f "menuopen-$id" ;;
+            *:11\"*) printf '%s\n' Neon > "curmodel-$id"; rm -f "menuopen-$id" ;;
             *:5\"*|*:6\"*)
                 assert_dispatch_owner
                 echo "end $id" >> sequence
@@ -127,9 +150,9 @@ case "$tool" in
                         esac ;;
                 esac
                 case "$MOCK_MODE" in
-                    pass|menu|draft*|retry|slowretry|delayed)
+                    pass|menu|draft*|retry|slowretry|delayed|carbon|carboninit|carbonshadow)
                         printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_submit_result","arguments":{"task_id":"%s","verdict":"PASS","summary":"done","blocks":[],"notes":[],"unchecked_scope":["manual"]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError ;;
-                    auditblock)
+                    auditblock|carbonaudit)
                         printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_submit_result","arguments":{"task_id":"%s","verdict":"BLOCK","summary":"found bug","blocks":[{"file":"src/lib.rs","line":3,"title":"race","trigger":"concurrent","expected":"serial","actual":"race","impact":"corrupt","evidence_type":"static_trace"}],"notes":[{"title":"suspect","detail":"maybe","upgrade_condition":"repro"}],"unchecked_scope":["manual"]}}}\n' "$id" | "$MOCK_MCP" | grep -qv isError ;;
                     plan|patch|forged)
                         grep -q "$id type_text .*advise_submit_result" calls

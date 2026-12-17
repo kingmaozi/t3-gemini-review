@@ -11,6 +11,7 @@ use std::{
 };
 
 const CHAT: &str = "AXTextArea|chat-input-mode|tab_stop_model_selector|send_button";
+const MENU: &str = "AXTextArea|chat-input-mode|tab_stop_model_selector|send_button|Carbon|Neon|代码和复杂工作|更深入的分析";
 const MODE: &str = "chat-input-mode-assign";
 const NO_MODE: Error = Error(5, "TASK_MODE_UNAVAILABLE");
 const NO_TARGET: Error = Error(5, "AX_TARGET_UNAVAILABLE");
@@ -23,19 +24,79 @@ struct Ui<'a> {
     retry: Duration,
 }
 
-fn ready(chat: &Snapshot) -> Result<()> {
+fn model_error(target: &str) -> Error {
+    if target.eq_ignore_ascii_case("Carbon") {
+        Error(5, "MODEL_NOT_CARBON")
+    } else {
+        Error(5, "MODEL_NOT_NEON")
+    }
+}
+
+fn word_hit(row: &str, word: &str) -> bool {
+    row.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+fn word_pair_hit(row: &str, first: &str, second: &str) -> bool {
+    let mut prev = None;
+    for token in row
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+    {
+        if prev.is_some_and(|p: &str| p.eq_ignore_ascii_case(first))
+            && token.eq_ignore_ascii_case(second)
+        {
+            return true;
+        }
+        prev = Some(token);
+    }
+    false
+}
+
+fn menu_hit(row: &str, target: &str) -> bool {
+    if row.contains("sidebar.")
+        || row.contains("tab_stop_model_selector")
+        || !row.contains("AXButton")
+    {
+        return false;
+    }
+    let (model, zh) = if target.eq_ignore_ascii_case("Carbon") {
+        ("Carbon", "代码和复杂工作")
+    } else {
+        ("Neon", "更深入的分析")
+    };
+    word_pair_hit(row, "4", model) || row.contains(zh)
+}
+
+fn unique_menu_item<'a>(view: &'a Snapshot, target: &str) -> Option<&'a str> {
+    if !view.complete() {
+        return None;
+    }
+    let candidates: Vec<&str> = view.rows().filter(|r| menu_hit(r, target)).collect();
+    match candidates.as_slice() {
+        [item] => Some(*item),
+        _ => None,
+    }
+}
+
+fn base_ready(chat: &Snapshot) -> Result<()> {
     if !chat.by_id(MODE).is_some_and(|s| s.contains("切换到对话")) {
         return Err(NO_MODE);
-    }
-    if !chat.by_id("tab_stop_model_selector").is_some_and(|s| {
-        s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|s| s.eq_ignore_ascii_case("Neon"))
-    }) {
-        return Err(Error(5, "MODEL_NOT_NEON"));
     }
     chat.by_role("AXTextArea").ok_or(NO_TARGET)?;
     if !chat.complete() {
         return Err(NO_TARGET);
+    }
+    Ok(())
+}
+
+fn ready(chat: &Snapshot, target: &str) -> Result<()> {
+    base_ready(chat)?;
+    if !chat
+        .by_id("tab_stop_model_selector")
+        .is_some_and(|s| word_hit(s, target))
+    {
+        return Err(model_error(target));
     }
     Ok(())
 }
@@ -117,7 +178,27 @@ impl Ui<'_> {
         }
     }
 
-    fn new_chat(&self) -> Result<Snapshot> {
+    fn ensure_model(&self, chat: Snapshot, target: &str) -> Result<Snapshot> {
+        if chat
+            .by_id("tab_stop_model_selector")
+            .is_some_and(|s| word_hit(s, target))
+        {
+            return Ok(chat);
+        }
+        let missing = || model_error(target);
+        let selector = chat.by_id("tab_stop_model_selector").ok_or_else(missing)?;
+        self.press(chat.token(selector)?)?;
+        let menu = self.wait(MENU, |view| {
+            unique_menu_item(view, target)
+                .ok_or_else(missing)
+                .map(|_| ())
+        })?;
+        let item = unique_menu_item(&menu, target).ok_or_else(missing)?;
+        self.press(menu.token(item)?)?;
+        self.wait(CHAT, |view| ready(view, target))
+    }
+
+    fn new_chat(&self, target_model: &str) -> Result<Snapshot> {
         let first = self.read(&format!("发起新对话|{CHAT}"))?;
         if let Some(row) = first
             .rows()
@@ -133,22 +214,22 @@ impl Ui<'_> {
             if view.by_id(MODE).is_some_and(|s| s.contains("切换到任务")) {
                 Ok(())
             } else {
-                ready(view)
+                base_ready(view)
             }
         })?;
         if let Some(row) = chat.by_id(MODE).filter(|s| s.contains("切换到任务")) {
             self.press(chat.token(row)?)?;
-            chat = self.wait(CHAT, ready)?;
+            chat = self.wait(CHAT, base_ready)?;
         }
         if dirty(&chat) {
             // AX writes can report an uncertain outcome. Only a fresh, clean input is safe.
             let _ = self.clear(&chat);
             chat = self.wait(CHAT, |view| {
-                ready(view)?;
+                base_ready(view)?;
                 if dirty(view) { Err(NO_TARGET) } else { Ok(()) }
             })?;
         }
-        Ok(chat)
+        self.ensure_model(chat, target_model)
     }
 
     fn submit(&self, id: &str) -> Result<()> {
@@ -198,6 +279,7 @@ pub(super) fn send(
     win: &Value,
     id: &str,
     text: &str,
+    target_model: &str,
     deadline: Instant,
     retry: Duration,
 ) -> Result<()> {
@@ -207,7 +289,7 @@ pub(super) fn send(
         deadline,
         retry,
     };
-    let chat = ui.new_chat()?;
+    let chat = ui.new_chat(target_model)?;
     let input = chat.token(chat.by_role("AXTextArea").ok_or(NO_TARGET)?)?;
     driver.call(
         "type_text",

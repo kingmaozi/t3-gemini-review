@@ -107,9 +107,12 @@ impl Advice {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
+        let policy = Policy::for_advice()?;
+        let model = policy.resolve_model(opt.model.as_deref())?;
         let mut task = json!({"taskId":id,"kind":"advise","mode":self.mode,"repoRoot":root,
             "repo":root.file_name().and_then(|s|s.to_str()),"head":head,"brief":brief,
             "allowedPaths":allowed,"focusFiles":focus});
+        task["model"] = json!(model);
         if self.mode == "patch" {
             self.retry_context(store, &mut task)?;
             crate::staging::init_staging(store, &task)?;
@@ -119,7 +122,7 @@ impl Advice {
             task["dryRun"] = json!(true);
             return Ok((0, task));
         }
-        let result = cua::run(store, &task, &Policy::for_advice()?, opt.timeout)?;
+        let result = cua::run(store, &task, &policy, opt.timeout, &model)?;
         if let Some(out) = &opt.out {
             store::atomic(out, report(&task, &result).as_bytes())?;
         }
@@ -140,8 +143,12 @@ fn report(task: &Value, result: &Value) -> String {
     fn text(v: &Value) -> &str {
         v.as_str().unwrap_or("")
     }
+    let model = task["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Neon");
     let mut lines = vec![
-        format!("# Gemini Neon 实施蓝图 · {}\n", text(&result["mode"])),
+        format!("# Gemini {model} 实施蓝图 · {}\n", text(&result["mode"])),
         format!(
             "{} · {} · {}\n",
             text(&task["repo"]),

@@ -16,14 +16,16 @@ pub(crate) struct Timing {
     start: Instant,
     slot: Option<(usize, Instant)>,
     sent: Option<Instant>,
+    model: String,
 }
 impl Timing {
-    pub fn new() -> Self {
+    pub fn new(model: &str) -> Self {
         Self {
             started_at_ms: now_ms(),
             start: Instant::now(),
             slot: None,
             sent: None,
+            model: model.to_owned(),
         }
     }
     pub fn acquired(&mut self, index: usize) {
@@ -62,7 +64,7 @@ impl Timing {
             },
         };
         let data = json!({
-            "taskId":id, "kind":task["kind"], "mode":task["mode"],
+            "taskId":id, "kind":task["kind"], "mode":task["mode"], "model":&self.model,
             "startedAtMs":self.started_at_ms,"slotIndex":self.slot.map(|(i,_)|i),
             "queueWaitMs":(acquired-self.start).as_millis(),
             "dispatchMs":(sent-acquired).as_millis(),"modelRunMs":(end-sent).as_millis(),

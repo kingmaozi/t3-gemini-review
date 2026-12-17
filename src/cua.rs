@@ -89,13 +89,14 @@ pub fn run(
     task: &Value,
     policy: &Policy,
     timeout: Option<Duration>,
+    model: &str,
 ) -> Result<Value> {
     let id = task["taskId"].as_str().ok_or(Error(2, "Invalid task"))?;
-    let mut stats = crate::telemetry::Timing::new();
+    let mut stats = crate::telemetry::Timing::new(model);
     let cap = Duration::from_secs(policy.total_hard_cap_sec);
     let hard = Instant::now() + timeout.map_or(cap, |t| t.min(cap));
-    let mut outcome =
-        Driver::check().and_then(|d| dispatch_and_wait(&d, store, task, policy, hard, &mut stats));
+    let mut outcome = Driver::check()
+        .and_then(|d| dispatch_and_wait(&d, store, task, policy, hard, &mut stats, model));
     let _terminal = store.terminal(id)?;
     let path = store.path(id, true)?;
     if outcome.is_err() && path.try_exists()? {
@@ -144,6 +145,7 @@ fn dispatch_and_wait(
     policy: &Policy,
     hard: Instant,
     stats: &mut crate::telemetry::Timing,
+    model: &str,
 ) -> Result<Value> {
     let id = task["taskId"].as_str().ok_or(Error(2, "Invalid task"))?;
     let poll = timing("POLL", 1500)?.max(Duration::from_millis(1));
@@ -165,7 +167,7 @@ fn dispatch_and_wait(
             &format!("t3-gemini-review-{id}"),
             LIMIT.min(remaining(deadline)?),
         )?;
-        dispatch::send(driver, &win, id, &prompt(id, task), deadline, retry)?;
+        dispatch::send(driver, &win, id, &prompt(id, task), model, deadline, retry)?;
         win
     };
     stats.dispatched();

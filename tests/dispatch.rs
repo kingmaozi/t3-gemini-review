@@ -441,3 +441,104 @@ fn v2_default_and_invalid_activity_limits() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn carbon_missing_menu_item_fails() -> Test {
+    let f = Fixture::new()?;
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbonfail")
+            .args(["--model", "carbon"])
+            .output()?,
+        5,
+    )?;
+    assert_eq!(res["error"], "MODEL_NOT_CARBON");
+    Ok(())
+}
+
+#[test]
+fn carboninit_auto_switches_back_to_neon() -> Test {
+    let f = Fixture::new()?;
+    let report = f.dir.join("report.md");
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carboninit")
+            .arg("--out")
+            .arg(&report)
+            .output()?,
+        0,
+    )?;
+    assert_eq!(res["verdict"], "PASS");
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(calls.contains(":3\""), "{calls}");
+    assert!(calls.contains(":11\""), "{calls}");
+    let tel: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Neon");
+    let md = fs::read_to_string(&report)?;
+    assert!(md.contains("# Gemini Neon 审查 · PASS"), "{md}");
+    Ok(())
+}
+
+#[test]
+fn carbon_menu_skips_sidebar_shadow_and_clicks_real_item() -> Test {
+    let f = Fixture::new()?;
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbonshadow")
+            .args(["--model", "carbon"])
+            .output()?,
+        0,
+    )?;
+    assert_eq!(res["verdict"], "PASS");
+    let id = res["task_id"].as_str().ok_or("task_id")?;
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(calls.contains(":10\""), "{calls}");
+    assert!(!calls.contains(":8\""), "{calls}");
+    let tel: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.queue.join(format!("telemetry/{id}.json")))?)?;
+    assert_eq!(tel["model"], "Carbon");
+    Ok(())
+}
+
+#[test]
+fn carbon_ambiguous_menu_candidates_are_not_clicked() -> Test {
+    let f = Fixture::new()?;
+    let res = output(
+        f.cli("run")
+            .env("MOCK_MODE", "carbonambiguous")
+            .args(["--model", "carbon"])
+            .output()?,
+        5,
+    )?;
+    assert_eq!(res["error"], "MODEL_NOT_CARBON");
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(!calls.contains(":10\""), "{calls}");
+    assert!(!calls.contains(":12\""), "{calls}");
+    Ok(())
+}
+
+fn assert_incomplete_carbon_menu_rejected(mode: &str) -> Test {
+    let f = Fixture::new()?;
+    let out = f
+        .cli("run")
+        .env("MOCK_MODE", mode)
+        .args(["--model", "carbon"])
+        .output()?;
+    let calls = fs::read_to_string(f.queue.join("calls"))?;
+    assert!(calls.contains(":3\""), "{calls}");
+    assert!(!calls.contains(":10\""), "{calls}");
+    assert_eq!(output(out, 5)?["error"], "MODEL_NOT_CARBON");
+    Ok(())
+}
+
+#[test]
+fn carbon_incomplete_menu_truncated_is_not_clicked() -> Test {
+    assert_incomplete_carbon_menu_rejected("carbontruncated")
+}
+
+#[test]
+fn carbon_incomplete_menu_degraded_is_not_clicked() -> Test {
+    assert_incomplete_carbon_menu_rejected("carbondegraded")
+}
